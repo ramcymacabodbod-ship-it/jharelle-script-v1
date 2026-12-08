@@ -1,0 +1,545 @@
+--// SERVICES
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+--// PLAYER
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = Workspace.CurrentCamera
+
+--// CLEANUP EXISTING UI
+if PlayerGui:FindFirstChild("TestSimulatorProUI") then
+    PlayerGui.TestSimulatorProUI:Destroy()
+end
+
+--// CONFIGURATION
+local Config = {
+    -- Farming
+    AutoFarmField = false,
+    SelectedField = "Sunflower Field",
+    FarmMode = "Tween", -- "Tween" or "Walk"
+    TweenSpeed = 65,
+    CollectTokens = true,
+    TokenRange = 65,
+    AutoDig = true,
+    AutoConvert = true,
+    
+    -- Combat & Bosses
+    AutoMobs = false,
+    SelectedMob = "Ladybug",
+    AutoBosses = false,
+    SelectedBoss = "King Beetle",
+    
+    -- Quests & Dispensers
+    AutoQuest = false,
+    SelectedQuestGiver = "Black Bear",
+    AutoDispensers = false,
+    AutoWealthClock = false,
+    
+    -- Hive Keeper & Smart Craft
+    HiveKeeper = false,
+    MinRoyalJellyKeep = 50,
+    SmartCraft = false,
+    CraftTarget = "Red Extract",
+    CraftAmount = 1,
+    AutoBlenderCollect = true,
+    
+    -- Movement
+    WalkSpeed = 35,
+    JumpPower = 65,
+    InfiniteJump = false,
+    Noclip = false,
+    
+    -- Misc
+    AntiAFK = true,
+    AutoBoost = false
+}
+
+--// DATA TABLES
+local Data = {
+    Fields = {
+        "Sunflower Field", "Dandelion Field", "Mushroom Field", "Blue Flower Field",
+        "Clover Field", "Strawberry Field", "Spider Field", "Bamboo Field",
+        "Pineapple Patch", "Stump Field", "Cactus Field", "Pumpkin Patch",
+        "Pine Tree Forest", "Rose Field", "Mountain Top Field", "Coconut Field", "Pepper Patch"
+    },
+    Mobs = {
+        "Ladybug", "Rhino Beetle", "Spider", "Mantis", "Scorpion", "Werewolf"
+    },
+    Bosses = {
+        "King Beetle", "Tunnel Bear", "Coconut Crab", "Stump Snail", "Mondo Chick"
+    },
+    QuestGivers = {
+        "Black Bear", "Brown Bear", "Mother Bear", "Panda Bear", "Science Bear", "Polar Bear", "Spirit Bear"
+    },
+    CraftRecipes = {
+        ["Red Extract"] = { ["Strawberry"] = 50, ["Royal Jelly"] = 10 },
+        ["Blue Extract"] = { ["Blueberry"] = 50, ["Royal Jelly"] = 10 },
+        ["Enzymes"] = { ["Pineapple"] = 50, ["Royal Jelly"] = 10 },
+        ["Oil"] = { ["Sunflower Seed"] = 50, ["Royal Jelly"] = 10 },
+        ["Glue"] = { ["Gumdrops"] = 50, ["Royal Jelly"] = 10 },
+        ["Tropical Drink"] = { ["Coconut"] = 10, ["Enzymes"] = 2, ["Oil"] = 2 },
+        ["Gumdrops"] = { ["Pineapple"] = 3, ["Strawberry"] = 3, ["Blueberry"] = 3 },
+        ["Moon Charm"] = { ["Pineapple"] = 5, ["Gumdrops"] = 5, ["Royal Jelly"] = 1 },
+        ["Glitter"] = { ["Moon Charm"] = 25, ["Magic Bean"] = 1 },
+        ["Star Jelly"] = { ["Royal Jelly"] = 100, ["Glitter"] = 3 },
+        ["Purple Potion"] = { ["Neonberry"] = 3, ["Red Extract"] = 3, ["Blue Extract"] = 3, ["Glue"] = 3 },
+        ["Soft Wax"] = { ["Honeysuckle"] = 5, ["Oil"] = 1, ["Royal Jelly"] = 10 },
+        ["Hard Wax"] = { ["Soft Wax"] = 3, ["Enzymes"] = 3, ["Bitterberry"] = 33, ["Royal Jelly"] = 33 },
+        ["Swirled Wax"] = { ["Hard Wax"] = 3, ["Soft Wax"] = 9, ["Purple Potion"] = 6, ["Royal Jelly"] = 3333 },
+        ["Caustic Wax"] = { ["Hard Wax"] = 5, ["Enzymes"] = 5, ["Neonberry"] = 25, ["Royal Jelly"] = 5252 },
+        ["Super Smoothie"] = { ["Neonberry"] = 3, ["Star Jelly"] = 3, ["Purple Potion"] = 3, ["Tropical Drink"] = 6 },
+        ["Turpentine"] = { ["Super Smoothie"] = 10, ["Caustic Wax"] = 10, ["Star Jelly"] = 100, ["Honeysuckle"] = 1000 }
+    }
+}
+
+--// STATE VARIABLES
+local State = {
+    CurrentTween = nil,
+    IsConverting = false,
+    IsCrafting = false,
+    UsingBlender = false,
+    StatusText = "Idle"
+}
+
+--// UTILITY FUNCTIONS
+local function GetCharacter()
+    return LocalPlayer.Character
+end
+
+local function GetHRP()
+    local char = GetCharacter()
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function GetHumanoid()
+    local char = GetCharacter()
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function StopTween()
+    if State.CurrentTween then
+        State.CurrentTween:Cancel()
+        State.CurrentTween = nil
+    end
+end
+
+local function MoveTo(targetCFrame, speed)
+    local hrp = GetHRP()
+    local hum = GetHumanoid()
+    if not hrp or not hum then return end
+
+    if Config.FarmMode == "Walk" then
+        StopTween()
+        hum:MoveTo(targetCFrame.Position)
+    else
+        local dist = (hrp.Position - targetCFrame.Position).Magnitude
+        if dist < 4 then return end
+        local duration = dist / (speed or Config.TweenSpeed)
+        local tweenInfo = TweenInfo.new(duration, Enum.EasingStyle.Linear)
+        StopTween()
+        State.CurrentTween = TweenService:Create(hrp, tweenInfo, {CFrame = targetCFrame})
+        State.CurrentTween:Play()
+    end
+end
+
+local function GetInventory()
+    local inv = {}
+    pcall(function()
+        local events = ReplicatedStorage:FindFirstChild("Events")
+        if events and events:FindFirstChild("RetrievePlayerStats") then
+            local stats = events.RetrievePlayerStats:InvokeServer()
+            if stats and stats.Eggs then
+                for item, count in pairs(stats.Eggs) do
+                    inv[item] = count
+                end
+            end
+        end
+    end)
+    if next(inv) == nil then
+        pcall(function()
+            local screenGui = PlayerGui:FindFirstChild("ScreenGui")
+            if screenGui and screenGui:FindFirstChild("Menus") then
+                local itemsMenu = screenGui.Menus:FindFirstChild("Children") and screenGui.Menus.Children:FindFirstChild("Eggs")
+                if itemsMenu then
+                    for _, slot in pairs(itemsMenu:GetDescendants()) do
+                        if slot:IsA("TextLabel") and slot.Name == "Count" and slot.Parent then
+                            local itemName = slot.Parent.Name
+                            local num = tonumber(slot.Text:gsub("%D", "")) or 0
+                            inv[itemName] = num
+                        end
+                    end
+                end
+            end
+        end)
+    end
+    return inv
+end
+
+local function GetPollenStats()
+    local current, max = 0, 100
+    pcall(function()
+        local coreStats = LocalPlayer:FindFirstChild("CoreStats")
+        if coreStats then
+            if coreStats:FindFirstChild("Pollen") then current = coreStats.Pollen.Value end
+            if coreStats:FindFirstChild("Capacity") then max = coreStats.Capacity.Value end
+        end
+    end)
+    return current, max
+end
+
+local function GetHivePosition()
+    local hives = Workspace:FindFirstChild("Honeycombs")
+    if hives then
+        for _, hive in pairs(hives:GetChildren()) do
+            local owner = hive:FindFirstChild("Owner")
+            if owner and tostring(owner.Value) == LocalPlayer.Name then
+                local spawnPos = hive:FindFirstChild("SpawnPos")
+                if spawnPos then
+                    return spawnPos.Value + Vector3.new(0, 3, 0)
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function GetFieldZone(fieldName)
+    local flowerZones = Workspace:FindFirstChild("FlowerZones")
+    if flowerZones then
+        return flowerZones:FindFirstChild(fieldName)
+    end
+    return nil
+end
+
+--// HIVE KEEPER LOGIC (ROYAL JELLY >= 50 CHECK)
+local function CanUseRoyalJelly(amountToUse)
+    local inv = GetInventory()
+    local currentRJ = inv["Royal Jelly"] or 0
+    -- Strictly keep below 50 Royal Jelly; only usable when currentRJ >= 50 and remaining >= 50
+    if currentRJ < Config.MinRoyalJellyKeep then
+        return false, currentRJ
+    end
+    if amountToUse and (currentRJ - amountToUse) < Config.MinRoyalJellyKeep then
+        return false, currentRJ
+    end
+    return true, currentRJ
+end
+
+local function ProcessHiveKeeper()
+    if not Config.HiveKeeper then return end
+    local canUse, currentRJ = CanUseRoyalJelly(1)
+    if not canUse then
+        State.StatusText = "Hive Keeper: Keeping RJ (" .. tostring(currentRJ) .. "/50)"
+        return
+    end
+
+    -- Safe to use Royal Jelly when >= 50
+    State.StatusText = "Hive Keeper: RJ Ready (" .. tostring(currentRJ) .. " >= 50)"
+    pcall(function()
+        local hives = Workspace:FindFirstChild("Honeycombs")
+        if not hives then return end
+        for _, hive in pairs(hives:GetChildren()) do
+            local owner = hive:FindFirstChild("Owner")
+            if owner and tostring(owner.Value) == LocalPlayer.Name then
+                local cells = hive:FindFirstChild("Cells")
+                if cells then
+                    for _, cell in pairs(cells:GetChildren()) do
+                        local beeType = cell:FindFirstChild("BeeType")
+                        -- Example: Roll basic/unassigned slots while preserving >= 50 Royal Jelly
+                        if beeType and (tostring(beeType.Value) == "" or tostring(beeType.Value) == "Basic") then
+                            local stillCanUse = CanUseRoyalJelly(1)
+                            if not stillCanUse then break end
+                            local cellX = cell:FindFirstChild("CellX") and cell.CellX.Value
+                            local cellY = cell:FindFirstChild("CellY") and cell.CellY.Value
+                            if cellX and cellY then
+                                ReplicatedStorage:WaitForChild("Events"):WaitForChild("ConstructHiveCellFromEgg"):InvokeServer(cellX, cellY, "Royal Jelly", 1, false)
+                                task.wait(0.35)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
+
+--// SMART CRAFT & BLENDER LOGIC
+local function HasMaterialsFor(recipeName, amount)
+    local recipe = Data.CraftRecipes[recipeName]
+    if not recipe then return false, nil end
+    local inv = GetInventory()
+    for mat, reqCount in pairs(recipe) do
+        local totalReq = reqCount * amount
+        local have = inv[mat] or 0
+        if mat == "Royal Jelly" and Config.HiveKeeper then
+            -- Ensure at least 50 Royal Jelly is kept if Hive Keeper protection is active
+            if have < Config.MinRoyalJellyKeep or (have - totalReq) < Config.MinRoyalJellyKeep then
+                return false, "Royal Jelly (Keep >= 50)", math.max(0, (totalReq + Config.MinRoyalJellyKeep) - have)
+            end
+        end
+        if have < totalReq then
+            return false, mat, totalReq - have
+        end
+    end
+    return true, nil, 0
+end
+
+local function IsBlenderDone()
+    local done = false
+    pcall(function()
+        local screenGui = PlayerGui:FindFirstChild("ScreenGui")
+        if screenGui then
+            for _, obj in pairs(screenGui:GetDescendants()) do
+                if obj:IsA("TextLabel") and obj.Visible then
+                    local txt = obj.Text:lower()
+                    if (txt:find("done") or txt:find("ready") or txt:find("claim") or txt == "00:00" or txt == "0:00") and obj.Parent and obj.Parent.Name:lower():find("blender") then
+                        done = true
+                        break
+                    end
+                end
+            end
+        end
+        local toys = Workspace:FindFirstChild("Toys")
+        local blender = toys and toys:FindFirstChild("Blender")
+        if blender then
+            local timer = blender:FindFirstChild("Timer") or blender:FindFirstChild("TimeLeft")
+            if timer and (timer.Value == 0 or tostring(timer.Value) == "00:00" or tostring(timer.Value) == "Done") then
+                done = true
+            end
+        end
+    end)
+    return done
+end
+
+local function StopBlenderOrder()
+    pcall(function()
+        local args = {
+            "StopOrder"
+        }
+        ReplicatedStorage:WaitForChild("Events"):WaitForChild("BlenderCommand"):InvokeServer(unpack(args))
+    end)
+end
+
+local function ProcessSmartCraft()
+    if not Config.SmartCraft then return end
+    
+    if State.UsingBlender then
+        if IsBlenderDone() then
+            State.StatusText = "Blender Done! Stopping & Collecting..."
+            StopBlenderOrder()
+            task.wait(0.3)
+            pcall(function()
+                ReplicatedStorage:WaitForChild("Events"):WaitForChild("BlenderCommand"):InvokeServer("ClaimOrder")
+            end)
+            State.UsingBlender = false
+            State.IsCrafting = false
+            return
+        else
+            State.StatusText = "Blender Crafting: " .. Config.CraftTarget
+            return
+        end
+    end
+
+    local canCraft, missingMat, missingAmt = HasMaterialsFor(Config.CraftTarget, Config.CraftAmount)
+    
+    if canCraft then
+        State.IsCrafting = true
+        State.StatusText = "Starting Blender: " .. Config.CraftTarget .. " x" .. Config.CraftAmount
+        
+        local toys = Workspace:FindFirstChild("Toys")
+        local blender = toys and toys:FindFirstChild("Blender")
+        if blender and blender:FindFirstChild("Platform") then
+            local hrp = GetHRP()
+            if hrp and (hrp.Position - blender.Platform.Position).Magnitude > 15 then
+                MoveTo(blender.Platform.CFrame + Vector3.new(0, 3, 0), Config.TweenSpeed)
+                task.wait(1)
+            end
+        end
+
+        local success = pcall(function()
+            local blenderRemote = ReplicatedStorage:WaitForChild("Events"):WaitForChild("BlenderCommand")
+            blenderRemote:InvokeServer("PlaceOrder", {
+                Recipe = Config.CraftTarget,
+                Count = Config.CraftAmount
+            })
+        end)
+
+        if success then
+            State.UsingBlender = true
+        else
+            State.IsCrafting = false
+        end
+    else
+        if missingMat and Data.CraftRecipes[missingMat] then
+            local subCanCraft = HasMaterialsFor(missingMat, missingAmt)
+            if subCanCraft then
+                State.StatusText = "Sub-Crafting: " .. missingMat .. " x" .. missingAmt
+                pcall(function()
+                    ReplicatedStorage:WaitForChild("Events"):WaitForChild("BlenderCommand"):InvokeServer("PlaceOrder", {
+                        Recipe = missingMat,
+                        Count = missingAmt
+                    })
+                end)
+                State.UsingBlender = true
+                return
+            end
+        end
+        State.StatusText = "Missing " .. tostring(missingMat) .. " (" .. tostring(missingAmt) .. ")"
+    end
+end
+
+--// AUTO FARM & COLLECT LOOP
+task.spawn(function()
+    while task.wait(0.15) do
+        pcall(function()
+            -- Hive Keeper Check
+            if Config.HiveKeeper then
+                ProcessHiveKeeper()
+            end
+
+            -- Smart Craft Priority Check
+            if Config.SmartCraft then
+                ProcessSmartCraft()
+                if State.UsingBlender or State.IsCrafting then
+                    return
+                end
+            end
+
+            -- Auto Dig
+            if Config.AutoDig then
+                local char = GetCharacter()
+                local tool = char and char:FindFirstChildOfClass("Tool")
+                if tool then
+                    tool:Activate()
+                end
+            end
+
+            -- Auto Farm Field
+            if Config.AutoFarmField then
+                local curPollen, maxPollen = GetPollenStats()
+                
+                if Config.AutoConvert and curPollen >= maxPollen and maxPollen > 0 then
+                    State.IsConverting = true
+                elseif curPollen <= 0 then
+                    State.IsConverting = false
+                end
+
+                if State.IsConverting then
+                    State.StatusText = "Converting Pollen at Hive..."
+                    local hivePos = GetHivePosition()
+                    local hrp = GetHRP()
+                    if hivePos and hrp then
+                        if (hrp.Position - hivePos).Magnitude > 8 then
+                            MoveTo(CFrame.new(hivePos), Config.TweenSpeed)
+                        else
+                            StopTween()
+                            local events = ReplicatedStorage:FindFirstChild("Events")
+                            if events and events:FindFirstChild("PlayerHiveCommand") then
+                                events.PlayerHiveCommand:FireServer("ToggleHoneyMaking")
+                            end
+                        end
+                    end
+                else
+                    local field = GetFieldZone(Config.SelectedField)
+                    local hrp = GetHRP()
+                    if field and hrp then
+                        State.StatusText = "Farming: " .. Config.SelectedField
+                        local targetCFrame = field.CFrame + Vector3.new(0, 4, 0)
+                        
+                        local foundToken = nil
+                        if Config.CollectTokens then
+                            local collectibles = Workspace:FindFirstChild("Collectibles")
+                            if collectibles then
+                                local shortest = Config.TokenRange
+                                for _, token in pairs(collectibles:GetChildren()) do
+                                    if token:IsA("BasePart") and token.Transparency < 0.8 then
+                                        local distToField = (token.Position - field.Position).Magnitude
+                                        local distToPlayer = (token.Position - hrp.Position).Magnitude
+                                        if distToField <= (field.Size.X / 2 + 10) and distToPlayer < shortest then
+                                            shortest = distToPlayer
+                                            foundToken = token
+                                        end
+                                    end
+                                end
+                            end
+                        end
+
+                        if foundToken then
+                            MoveTo(CFrame.new(foundToken.Position), Config.TweenSpeed)
+                        else
+                            local distToCenter = (hrp.Position - field.Position).Magnitude
+                            if distToCenter > (field.Size.X / 2) then
+                                MoveTo(targetCFrame, Config.TweenSpeed)
+                            else
+                                local rx = math.random(-math.floor(field.Size.X/3), math.floor(field.Size.X/3))
+                                local rz = math.random(-math.floor(field.Size.Z/3), math.floor(field.Size.Z/3))
+                                MoveTo(field.CFrame * CFrame.new(rx, 4, rz), Config.TweenSpeed)
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+end)
+
+--// AUTO MOBS & BOSSES LOOP
+task.spawn(function()
+    while task.wait(0.3) do
+        pcall(function()
+            local hrp = GetHRP()
+            if not hrp then return end
+
+            if Config.AutoMobs or Config.AutoBosses then
+                local monsters = Workspace:FindFirstChild("Monsters")
+                if monsters then
+                    for _, mob in pairs(monsters:GetChildren()) do
+                        local mobRoot = mob:FindFirstChild("HumanoidRootPart") or mob:FindFirstChild("Torso")
+                        local mobHum = mob:FindFirstChildOfClass("Humanoid")
+                        if mobRoot and mobHum and mobHum.Health > 0 then
+                            local isTargetMob = Config.AutoMobs and mob.Name:find(Config.SelectedMob)
+                            local isTargetBoss = Config.AutoBosses and mob.Name:find(Config.SelectedBoss)
+                            if isTargetMob or isTargetBoss then
+                                State.StatusText = "Fighting: " .. mob.Name
+                                MoveTo(mobRoot.CFrame * CFrame.new(0, 12, 0), Config.TweenSpeed)
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end)
+    end
+end)
+
+--// AUTO DISPENSERS & WEALTH CLOCK LOOP
+task.spawn(function()
+    while task.wait(5) do
+        pcall(function()
+            local events = ReplicatedStorage:FindFirstChild("Events")
+            local toyEvent = events and events:FindFirstChild("ToyEvent")
+            if not toyEvent then return end
+
+            if Config.AutoWealthClock then
+                toyEvent:FireServer("Wealth Clock")
+            end
+
+            if Config.AutoDispensers then
+                local dispensers = {
+                    "Free Royal Jelly Dispenser",
+                    "Blueberry Dispenser",
+                    "Strawberry Dispenser",
+                    "Treat Dispenser",
+                    "Coconut Dispenser",
+                    "Glue Dispenser",
+                    "Free Ant Pass Dispenser"
+                }
+                for _, disp in ipairs(dispensers) do
+                    toyEvent:FireServer(disp)
+                    task.wait(0.
