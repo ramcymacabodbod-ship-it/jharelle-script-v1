@@ -1,0 +1,1050 @@
+--// SERVICES //--
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+
+--// MODULES //--
+local Cache = require(ReplicatedStorage:WaitForChild("ClientStatCache"))
+local Events = require(ReplicatedStorage:WaitForChild("Events"))
+local StatTools = require(ReplicatedStorage:WaitForChild("StatTools"))
+local HoneycombTools = require(ReplicatedStorage:WaitForChild("HoneycombTools"))
+local BeeTypes = require(ReplicatedStorage:WaitForChild("BeeTypes"))
+local BeeStats = require(ReplicatedStorage:WaitForChild("BeeStats"))
+
+--// STATE & CONFIG //--
+local isRunning = false
+local isHatchingEmptySlots = false
+local currentSessionId = 0
+
+local Config = {
+    TargetBee = "Basic",
+    RequireGifted = false,
+    SelectedEgg = "RoyalJelly", -- "RoyalJelly", "StarJelly", "Basic", "Silver", "Gold"
+    EmptySlotEgg = "Basic",     -- "Basic", "Silver", "Gold" (Used when filling empty unlocked slots)
+    AutoBuyJelly = true,
+    AutoBuyBasicEgg = true,
+    Delay = 0.25,
+    UseUntil = false,
+    SelectedSlots = {}
+}
+
+--// BUILD BEE LIST //--
+local AllBees = {}
+local seenBees = {}
+
+local function addBeeName(name)
+    if type(name) == "string" and name ~= "" and name ~= "Empty" and not seenBees[name] then
+        seenBees[name] = true
+        table.insert(AllBees, name)
+    end
+end
+
+local okTypes, typesData = pcall(function()
+    if type(BeeTypes.GetTypes) == "function" then
+        return BeeTypes.GetTypes()
+    end
+    return nil
+end)
+
+if okTypes and type(typesData) == "table" then
+    for k, v in pairs(typesData) do
+        if type(v) == "table" and v.Name then
+            addBeeName(v.Name)
+        elseif type(k) == "string" then
+            addBeeName(k)
+        end
+    end
+end
+
+if #AllBees == 0 then
+    AllBees = {
+        "Basic", "Bomber", "Brave", "Bumble", "Cool", "Hasty", "Looker", "Rad", "Rascal", "Stubborn",
+        "Bubble", "Bucko", "Commander", "Demo", "Exhausted", "Fire", "Frosty", "Honey", "Rage", "Riley", "Shocked",
+        "Baby", "Carpenter", "Demon", "Diamond", "Lion", "Music", "Ninja", "Shy",
+        "Buoyant", "Fuzzy", "Precise", "Spicy", "Tadpole", "Vector",
+        "Bear", "Cobalt", "Crimson", "Digital", "Festive", "Gummy", "Photon", "Puppy", "Tabby", "Vicious", "Windy"
+    }
+else
+    table.sort(AllBees)
+end
+
+--// PALETTE //--
+local Theme = {
+    Bg        = Color3.fromRGB(24, 24, 28),
+    Surface   = Color3.fromRGB(32, 32, 38),
+    Surface2  = Color3.fromRGB(42, 42, 50),
+    Hover     = Color3.fromRGB(52, 52, 62),
+    Accent    = Color3.fromRGB(255, 195, 45),
+    AccentDim = Color3.fromRGB(185, 135, 25),
+    Green     = Color3.fromRGB(70, 210, 120),
+    Red       = Color3.fromRGB(235, 80, 80),
+    Cyan      = Color3.fromRGB(80, 200, 255),
+    Text      = Color3.fromRGB(242, 242, 245),
+    TextDim   = Color3.fromRGB(160, 160, 172),
+    Border    = Color3.fromRGB(58, 58, 68),
+    Gifted    = Color3.fromRGB(255, 225, 110),
+    EmptySlot = Color3.fromRGB(48, 85, 115),
+    Locked    = Color3.fromRGB(26, 26, 30)
+}
+
+--// HELPERS //--
+local function getSlotKey(x, y)
+    return x .. "," .. y
+end
+
+local function isCellGifted(cell)
+    if not cell then return false end
+    local ok, res = pcall(function()
+        return BeeStats.HasTrait(cell, "Gifted")
+    end)
+    if ok and res then return true end
+    if type(cell.Traits) == "table" then
+        for _, t in pairs(cell.Traits) do
+            if t == "Gifted" then return true end
+        end
+    end
+    return cell.Gifted == true
+end
+
+local function getHiveStatus()
+    local stats = Cache:Get()
+    local currentBees = StatTools.CountBees(stats)
+    local unlockedSlots = (stats and stats.UnlockedCells) or HoneycombTools.GetUnlockedCellCount()
+    local missingBees = math.max(0, unlockedSlots - currentBees)
+    return currentBees, unlockedSlots, missingBees
+end
+
+local function getUnlockedEmptySlots()
+    local emptySlots = {}
+    local hiveModel = HoneycombTools.GetLocalPlayerHoneycomb()
+    local stats = Cache:Get()
+    local hc = stats and stats.Honeycomb
+
+    if hiveModel and hiveModel:FindFirstChild("Cells") and hc then
+        for x = 1, 5 do
+            for y = 1, 10 do
+                local cellPart = hiveModel.Cells:FindFirstChild("C" .. x .. "," .. y)
+                local cellLocked = cellPart and cellPart:FindFirstChild("CellLocked")
+                local isLocked = cellLocked and cellLocked.Value or false
+                local cellData = hc["x" .. x] and hc["x" .. x]["y" .. y]
+
+                if not isLocked and (not cellData or not cellData.Type or cellData.Type == "" or cellData.Type == "Empty") then
+                    table.insert(emptySlots, {x = x, y = y})
+                end
+            end
+        end
+    end
+
+    -- Prioritize lower Y rows first so bees are always rooted to the hive floor
+    table.sort(emptySlots, function(a, b)
+        if a.y == b.y then
+            return a.x < b.x
+        end
+        return a.y < b.y
+    end)
+
+    return emptySlots
+end
+
+local function scanHive()
+    local grid = {}
+    local stats = Cache:Get()
+    local hiveModel = HoneycombTools.GetLocalPlayerHoneycomb()
+    local cellsFolder = hiveModel and hiveModel:FindFirstChild("Cells")
+    local hc = stats and stats.Honeycomb
+
+    for x = 1, 5 do
+        grid[x] = {}
+        for y = 1, 10 do
+            local cell = hc and hc["x" .. x] and hc["x" .. x]["y" .. y]
+            local cellPart = cellsFolder and cellsFolder:FindFirstChild("C" .. x .. "," .. y)
+            local cellLocked = cellPart and cellPart:FindFirstChild("CellLocked")
+            local isLocked = cellLocked and cellLocked.Value or false
+
+            if cell and cell.Type and cell.Type ~= "" and cell.Type ~= "Empty" then
+                grid[x][y] = {
+                    bee = cell.Type,
+                    gifted = isCellGifted(cell),
+                    level = cell.Lvl or 1,
+                    locked = false,
+                    emptyUnlocked = false
+                }
+            else
+                grid[x][y] = {
+                    bee = nil,
+                    gifted = false,
+                    level = 0,
+                    locked = isLocked,
+                    emptyUnlocked = not isLocked
+                }
+            end
+        end
+    end
+    return grid
+end
+
+local function checkTargetMatch(cellInfo)
+    if not cellInfo or not cellInfo.bee then return false end
+    if cellInfo.bee ~= Config.TargetBee then return false end
+    if Config.RequireGifted and not cellInfo.gifted then return false end
+    return true
+end
+
+local function getItemCount(itemName)
+    local stats = Cache:Get()
+    if stats and stats.Eggs then
+        return stats.Eggs[itemName] or 0
+    end
+    return 0
+end
+
+local function ensureEggAvailable(eggName)
+    if getItemCount(eggName) > 0 then
+        return true
+    end
+
+    if eggName == "RoyalJelly" and Config.AutoBuyJelly then
+        pcall(function()
+            Events.ClientCall("ItemPackageEvent", "Purchase", {
+                Type = "RoyalJelly",
+                Category = "Eggs",
+                Amount = 1
+            })
+        end)
+        task.wait(0.2)
+        return getItemCount("RoyalJelly") > 0
+    elseif eggName == "Basic" and Config.AutoBuyBasicEgg then
+        pcall(function()
+            Events.ClientCall("ItemPackageEvent", "Purchase", {
+                Type = "Basic",
+                Category = "Eggs",
+                Amount = 1
+            })
+        end)
+        task.wait(0.2)
+        return getItemCount("Basic") > 0
+    end
+
+    return false
+end
+
+local function getShortBeeName(name)
+    if not name then return "---" end
+    if #name <= 7 then return name end
+    return string.sub(name, 1, 6) .. "."
+end
+
+--// DESTROY PREVIOUS UI //--
+local parentGui = gethui and gethui() or CoreGui
+local oldUi = parentGui:FindFirstChild("ModernBeeSimUI")
+if oldUi then oldUi:Destroy() end
+
+--// CREATE UI //--
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ModernBeeSimUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = parentGui
+
+local Main = Instance.new("Frame")
+Main.Name = "Main"
+Main.Size = UDim2.new(0, 620, 0, 445)
+Main.Position = UDim2.new(0.5, -310, 0.5, -222)
+Main.BackgroundColor3 = Theme.Bg
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 10)
+MainCorner.Parent = Main
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Theme.Border
+MainStroke.Thickness = 1
+MainStroke.Parent = Main
+
+--// TOP BAR (DRAGGABLE) //--
+local TopBar = Instance.new("Frame")
+TopBar.Name = "TopBar"
+TopBar.Size = UDim2.new(1, 0, 0, 38)
+TopBar.BackgroundColor3 = Theme.Surface
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Main
+
+local TopCorner = Instance.new("UICorner")
+TopCorner.CornerRadius = UDim.new(0, 10)
+TopCorner.Parent = TopBar
+
+local TopCover = Instance.new("Frame")
+TopCover.Size = UDim2.new(1, 0, 0, 10)
+TopCover.Position = UDim2.new(0, 0, 1, -10)
+TopCover.BackgroundColor3 = Theme.Surface
+TopCover.BorderSizePixel = 0
+TopCover.Parent = TopBar
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -140, 1, 0)
+Title.Position = UDim2.new(0, 14, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBold
+Title.Text = "BEE SIMULATOR  |  HIVE & AUTO-JELLY"
+Title.TextColor3 = Theme.Accent
+Title.TextSize = 13
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TopBar
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 26, 0, 26)
+CloseBtn.Position = UDim2.new(1, -34, 0.5, -13)
+CloseBtn.BackgroundColor3 = Theme.Surface2
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.Text = "×"
+CloseBtn.TextColor3 = Theme.TextDim
+CloseBtn.TextSize = 16
+CloseBtn.AutoButtonColor = false
+CloseBtn.Parent = TopBar
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
+
+CloseBtn.MouseEnter:Connect(function()
+    CloseBtn.BackgroundColor3 = Theme.Red
+    CloseBtn.TextColor3 = Theme.Text
+end)
+CloseBtn.MouseLeave:Connect(function()
+    CloseBtn.BackgroundColor3 = Theme.Surface2
+    CloseBtn.TextColor3 = Theme.TextDim
+end)
+CloseBtn.MouseButton1Click:Connect(function()
+    isRunning = false
+    isHatchingEmptySlots = false
+    currentSessionId += 1
+    ScreenGui:Destroy()
+end)
+
+-- Smooth Dragging
+local dragging, dragInput, dragStart, startPos
+TopBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = Main.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+TopBar.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement then
+        dragInput = input
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+--// BODY CONTAINER //--
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -24, 1, -50)
+Body.Position = UDim2.new(0, 12, 0, 44)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+--// LEFT PANEL: HIVE GRID //--
+local LeftPanel = Instance.new("Frame")
+LeftPanel.Size = UDim2.new(0, 316, 1, 0)
+LeftPanel.BackgroundColor3 = Theme.Surface
+LeftPanel.BorderSizePixel = 0
+LeftPanel.Parent = Body
+Instance.new("UICorner", LeftPanel).CornerRadius = UDim.new(0, 8)
+Instance.new("UIStroke", LeftPanel).Color = Theme.Border
+
+local HiveHeader = Instance.new("TextLabel")
+HiveHeader.Size = UDim2.new(1, -135, 0, 28)
+HiveHeader.Position = UDim2.new(0, 10, 0, 4)
+HiveHeader.BackgroundTransparency = 1
+HiveHeader.Font = Enum.Font.GothamBold
+HiveHeader.Text = "HIVE SLOTS (25 / 28)"
+HiveHeader.TextColor3 = Theme.Text
+HiveHeader.TextSize = 11
+HiveHeader.TextXAlignment = Enum.TextXAlignment.Left
+HiveHeader.Parent = LeftPanel
+
+local ClearSlotsBtn = Instance.new("TextButton")
+ClearSlotsBtn.Size = UDim2.new(0, 56, 0, 20)
+ClearSlotsBtn.Position = UDim2.new(1, -124, 0, 8)
+ClearSlotsBtn.BackgroundColor3 = Theme.Surface2
+ClearSlotsBtn.Font = Enum.Font.GothamSemibold
+ClearSlotsBtn.Text = "Clear"
+ClearSlotsBtn.TextColor3 = Theme.TextDim
+ClearSlotsBtn.TextSize = 11
+ClearSlotsBtn.Parent = LeftPanel
+Instance.new("UICorner", ClearSlotsBtn).CornerRadius = UDim.new(0, 5)
+
+local RefreshBtn = Instance.new("TextButton")
+RefreshBtn.Size = UDim2.new(0, 58, 0, 20)
+RefreshBtn.Position = UDim2.new(1, -64, 0, 8)
+RefreshBtn.BackgroundColor3 = Theme.Surface2
+RefreshBtn.Font = Enum.Font.GothamSemibold
+RefreshBtn.Text = "Refresh"
+RefreshBtn.TextColor3 = Theme.Accent
+RefreshBtn.TextSize = 11
+RefreshBtn.Parent = LeftPanel
+Instance.new("UICorner", RefreshBtn).CornerRadius = UDim.new(0, 5)
+
+local GridFrame = Instance.new("Frame")
+GridFrame.Size = UDim2.new(1, -16, 1, -40)
+GridFrame.Position = UDim2.new(0, 8, 0, 32)
+GridFrame.BackgroundTransparency = 1
+GridFrame.Parent = LeftPanel
+
+local SlotButtons = {}
+local colW = 1 / 5
+local rowH = 1 / 10
+
+for x = 1, 5 do
+    SlotButtons[x] = {}
+    for y = 1, 10 do
+        local displayRow = 10 - y
+        local key = getSlotKey(x, y)
+
+        local slotBtn = Instance.new("TextButton")
+        slotBtn.Name = "Slot_" .. x .. "_" .. y
+        slotBtn.Size = UDim2.new(colW, -4, rowH, -3)
+        slotBtn.Position = UDim2.new((x - 1) * colW, 2, displayRow * rowH, 1)
+        slotBtn.BackgroundColor3 = Theme.Surface2
+        slotBtn.BorderSizePixel = 0
+        slotBtn.Font = Enum.Font.GothamSemibold
+        slotBtn.Text = "---"
+        slotBtn.TextColor3 = Theme.TextDim
+        slotBtn.TextSize = 10
+        slotBtn.AutoButtonColor = false
+        slotBtn.Parent = GridFrame
+
+        Instance.new("UICorner", slotBtn).CornerRadius = UDim.new(0, 4)
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Theme.Border
+        stroke.Thickness = 1
+        stroke.Parent = slotBtn
+
+        slotBtn.MouseButton1Click:Connect(function()
+            if Config.SelectedSlots[key] then
+                Config.SelectedSlots[key] = nil
+            else
+                Config.SelectedSlots[key] = true
+            end
+            RefreshHiveUI()
+        end)
+
+        SlotButtons[x][y] = {Button = slotBtn, Stroke = stroke}
+    end
+end
+
+--// RIGHT PANEL: CONTROLS //--
+local RightPanel = Instance.new("Frame")
+RightPanel.Size = UDim2.new(1, -326, 1, 0)
+RightPanel.Position = UDim2.new(0, 326, 0, 0)
+RightPanel.BackgroundColor3 = Theme.Surface
+RightPanel.BorderSizePixel = 0
+RightPanel.Parent = Body
+Instance.new("UICorner", RightPanel).CornerRadius = UDim.new(0, 8)
+Instance.new("UIStroke", RightPanel).Color = Theme.Border
+
+local ControlsScroll = Instance.new("ScrollingFrame")
+ControlsScroll.Size = UDim2.new(1, -16, 1, -16)
+ControlsScroll.Position = UDim2.new(0, 8, 0, 8)
+ControlsScroll.BackgroundTransparency = 1
+ControlsScroll.BorderSizePixel = 0
+ControlsScroll.ScrollBarThickness = 3
+ControlsScroll.ScrollBarImageColor3 = Theme.Border
+ControlsScroll.CanvasSize = UDim2.new(0, 0, 0, 560)
+ControlsScroll.Parent = RightPanel
+
+local UIList = Instance.new("UIListLayout")
+UIList.Padding = UDim.new(0, 8)
+UIList.SortOrder = Enum.SortOrder.LayoutOrder
+UIList.Parent = ControlsScroll
+
+-- Helper to create section labels
+local function makeLabel(text, order)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 14)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.Text = text
+    lbl.TextColor3 = Theme.TextDim
+    lbl.TextSize = 10
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.LayoutOrder = order
+    lbl.Parent = ControlsScroll
+    return lbl
+end
+
+-- Helper to create toggle rows
+local function makeToggle(text, defaultVal, order, callback)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, 0, 0, 28)
+    row.BackgroundColor3 = Theme.Surface2
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.LayoutOrder = order
+    row.Parent = ControlsScroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -46, 1, 0)
+    lbl.Position = UDim2.new(0, 10, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.Text = text
+    lbl.TextColor3 = Theme.Text
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(0, 32, 0, 16)
+    pill.Position = UDim2.new(1, -40, 0.5, -8)
+    pill.BackgroundColor3 = defaultVal and Theme.Accent or Theme.Bg
+    pill.Parent = row
+    Instance.new("UICorner", pill).CornerRadius = UDim.new(1, 0)
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.new(0, 12, 0, 12)
+    dot.Position = defaultVal and UDim2.new(1, -14, 0.5, -6) or UDim2.new(0, 2, 0.5, -6)
+    dot.BackgroundColor3 = Theme.Text
+    dot.Parent = pill
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+
+    local state = defaultVal
+    row.MouseButton1Click:Connect(function()
+        state = not state
+        pill.BackgroundColor3 = state and Theme.Accent or Theme.Bg
+        dot.Position = state and UDim2.new(1, -14, 0.5, -6) or UDim2.new(0, 2, 0.5, -6)
+        callback(state)
+    end)
+end
+
+--// MISSING HIVE SLOTS SECTION //--
+makeLabel("MISSING HIVE SLOTS (AUTO-HATCH)", 1)
+
+local MissingSlotStatusLbl = Instance.new("TextLabel")
+MissingSlotStatusLbl.Size = UDim2.new(1, 0, 0, 18)
+MissingSlotStatusLbl.BackgroundTransparency = 1
+MissingSlotStatusLbl.Font = Enum.Font.GothamSemibold
+MissingSlotStatusLbl.Text = "Bees: 25 / 28  |  Missing: 3"
+MissingSlotStatusLbl.TextColor3 = Theme.Cyan
+MissingSlotStatusLbl.TextSize = 11
+MissingSlotStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+MissingSlotStatusLbl.LayoutOrder = 2
+MissingSlotStatusLbl.Parent = ControlsScroll
+
+-- Egg Choice for Empty Slots: Basic / Silver / Gold
+local EmptyEggRow = Instance.new("Frame")
+EmptyEggRow.Size = UDim2.new(1, 0, 0, 26)
+EmptyEggRow.BackgroundTransparency = 1
+EmptyEggRow.LayoutOrder = 3
+EmptyEggRow.Parent = ControlsScroll
+
+local EmptyEggLayout = Instance.new("UIListLayout")
+EmptyEggLayout.FillDirection = Enum.FillDirection.Horizontal
+EmptyEggLayout.Padding = UDim.new(0, 4)
+EmptyEggLayout.Parent = EmptyEggRow
+
+local emptyEggChoices = {
+    {Id = "Basic",  Label = "Basic Egg"},
+    {Id = "Silver", Label = "Silver Egg"},
+    {Id = "Gold",   Label = "Gold Egg"}
+}
+local emptyEggBtns = {}
+
+for _, item in ipairs(emptyEggChoices) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.333, -3, 1, 0)
+    b.BackgroundColor3 = (Config.EmptySlotEgg == item.Id) and Theme.Cyan or Theme.Surface2
+    b.Font = Enum.Font.GothamBold
+    b.Text = item.Label
+    b.TextColor3 = (Config.EmptySlotEgg == item.Id) and Theme.Bg or Theme.Text
+    b.TextSize = 10
+    b.Parent = EmptyEggRow
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+    emptyEggBtns[item.Id] = b
+
+    b.MouseButton1Click:Connect(function()
+        Config.EmptySlotEgg = item.Id
+        for id, btn in pairs(emptyEggBtns) do
+            local active = (id == item.Id)
+            btn.BackgroundColor3 = active and Theme.Cyan or Theme.Surface2
+            btn.TextColor3 = active and Theme.Bg or Theme.Text
+        end
+    end)
+end
+
+makeToggle("Auto-Buy Basic Egg (if 0)", Config.AutoBuyBasicEgg, 4, function(v)
+    Config.AutoBuyBasicEgg = v
+end)
+
+local HatchEmptyBtn = Instance.new("TextButton")
+HatchEmptyBtn.Size = UDim2.new(1, 0, 0, 30)
+HatchEmptyBtn.BackgroundColor3 = Theme.Cyan
+HatchEmptyBtn.Font = Enum.Font.GothamBold
+HatchEmptyBtn.Text = "HATCH MISSING SLOTS"
+HatchEmptyBtn.TextColor3 = Theme.Bg
+HatchEmptyBtn.TextSize = 11
+HatchEmptyBtn.LayoutOrder = 5
+HatchEmptyBtn.Parent = ControlsScroll
+Instance.new("UICorner", HatchEmptyBtn).CornerRadius = UDim.new(0, 6)
+
+--// TARGET BEE DROPDOWN //--
+makeLabel("TARGET BEE (AUTO-JELLY)", 6)
+
+local DropBtn = Instance.new("TextButton")
+DropBtn.Size = UDim2.new(1, 0, 0, 28)
+DropBtn.BackgroundColor3 = Theme.Surface2
+DropBtn.Font = Enum.Font.GothamSemibold
+DropBtn.Text = "  " .. Config.TargetBee .. " Bee  ▼"
+DropBtn.TextColor3 = Theme.Accent
+DropBtn.TextSize = 11
+DropBtn.TextXAlignment = Enum.TextXAlignment.Left
+DropBtn.LayoutOrder = 7
+DropBtn.Parent = ControlsScroll
+Instance.new("UICorner", DropBtn).CornerRadius = UDim.new(0, 6)
+
+local DropContainer = Instance.new("Frame")
+DropContainer.Size = UDim2.new(1, 0, 0, 125)
+DropContainer.BackgroundColor3 = Theme.Bg
+DropContainer.Visible = false
+DropContainer.LayoutOrder = 8
+DropContainer.Parent = ControlsScroll
+Instance.new("UICorner", DropContainer).CornerRadius = UDim.new(0, 6)
+Instance.new("UIStroke", DropContainer).Color = Theme.Border
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Size = UDim2.new(1, -10, 0, 22)
+SearchBox.Position = UDim2.new(0, 5, 0, 5)
+SearchBox.BackgroundColor3 = Theme.Surface2
+SearchBox.Font = Enum.Font.Gotham
+SearchBox.PlaceholderText = "Search bee..."
+SearchBox.PlaceholderColor3 = Theme.TextDim
+SearchBox.Text = ""
+SearchBox.TextColor3 = Theme.Text
+SearchBox.TextSize = 11
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = DropContainer
+Instance.new("UICorner", SearchBox).CornerRadius = UDim.new(0, 4)
+
+local BeeListScroll = Instance.new("ScrollingFrame")
+BeeListScroll.Size = UDim2.new(1, -10, 1, -34)
+BeeListScroll.Position = UDim2.new(0, 5, 0, 30)
+BeeListScroll.BackgroundTransparency = 1
+BeeListScroll.BorderSizePixel = 0
+BeeListScroll.ScrollBarThickness = 3
+BeeListScroll.Parent = DropContainer
+
+local BeeListLayout = Instance.new("UIListLayout")
+BeeListLayout.Padding = UDim.new(0, 2)
+BeeListLayout.Parent = BeeListScroll
+
+local function populateBeeList(filter)
+    for _, child in ipairs(BeeListScroll:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    local count = 0
+    local q = string.lower(filter or "")
+    for _, bName in ipairs(AllBees) do
+        if q == "" or string.find(string.lower(bName), q, 1, true) then
+            count += 1
+            local item = Instance.new("TextButton")
+            item.Size = UDim2.new(1, -4, 0, 20)
+            item.BackgroundColor3 = (bName == Config.TargetBee) and Theme.Surface2 or Theme.Bg
+            item.Font = Enum.Font.Gotham
+            item.Text = "  " .. bName .. " Bee"
+            item.TextColor3 = (bName == Config.TargetBee) and Theme.Accent or Theme.Text
+            item.TextSize = 11
+            item.TextXAlignment = Enum.TextXAlignment.Left
+            item.Parent = BeeListScroll
+            Instance.new("UICorner", item).CornerRadius = UDim.new(0, 4)
+
+            item.MouseButton1Click:Connect(function()
+                Config.TargetBee = bName
+                DropBtn.Text = "  " .. Config.TargetBee .. " Bee  ▼"
+                DropContainer.Visible = false
+                RefreshHiveUI()
+            end)
+        end
+    end
+    BeeListScroll.CanvasSize = UDim2.new(0, 0, 0, count * 22)
+end
+
+populateBeeList("")
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    populateBeeList(SearchBox.Text)
+end)
+DropBtn.MouseButton1Click:Connect(function()
+    DropContainer.Visible = not DropContainer.Visible
+end)
+
+--// EGG / JELLY SELECTOR //--
+makeLabel("TRANSFORM ITEM", 9)
+
+local EggRow = Instance.new("Frame")
+EggRow.Size = UDim2.new(1, 0, 0, 26)
+EggRow.BackgroundTransparency = 1
+EggRow.LayoutOrder = 10
+EggRow.Parent = ControlsScroll
+
+local EggGrid = Instance.new("UIListLayout")
+EggGrid.FillDirection = Enum.FillDirection.Horizontal
+EggGrid.Padding = UDim.new(0, 4)
+EggGrid.Parent = EggRow
+
+local eggChoices = {
+    {Id = "RoyalJelly", Label = "RJ"},
+    {Id = "StarJelly",  Label = "Star"},
+    {Id = "Basic",      Label = "Basic"},
+    {Id = "Silver",     Label = "Silver"},
+    {Id = "Gold",       Label = "Gold"}
+}
+local eggBtns = {}
+
+for _, item in ipairs(eggChoices) do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.2, -3, 1, 0)
+    b.BackgroundColor3 = (Config.SelectedEgg == item.Id) and Theme.Accent or Theme.Surface2
+    b.Font = Enum.Font.GothamBold
+    b.Text = item.Label
+    b.TextColor3 = (Config.SelectedEgg == item.Id) and Theme.Bg or Theme.Text
+    b.TextSize = 10
+    b.Parent = EggRow
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+    eggBtns[item.Id] = b
+
+    b.MouseButton1Click:Connect(function()
+        Config.SelectedEgg = item.Id
+        for id, btn in pairs(eggBtns) do
+            local active = (id == item.Id)
+            btn.BackgroundColor3 = active and Theme.Accent or Theme.Surface2
+            btn.TextColor3 = active and Theme.Bg or Theme.Text
+        end
+    end)
+end
+
+--// TOGGLES //--
+makeLabel("AUTO-JELLY SETTINGS", 11)
+makeToggle("Require Gifted", Config.RequireGifted, 12, function(v)
+    Config.RequireGifted = v
+    RefreshHiveUI()
+end)
+makeToggle("Auto-Buy Royal Jelly", Config.AutoBuyJelly, 13, function(v)
+    Config.AutoBuyJelly = v
+end)
+makeToggle("Server Auto-Jelly (UseUntil)", Config.UseUntil, 14, function(v)
+    Config.UseUntil = v
+end)
+
+--// DELAY INPUT //--
+local DelayRow = Instance.new("Frame")
+DelayRow.Size = UDim2.new(1, 0, 0, 28)
+DelayRow.BackgroundColor3 = Theme.Surface2
+DelayRow.LayoutOrder = 15
+DelayRow.Parent = ControlsScroll
+Instance.new("UICorner", DelayRow).CornerRadius = UDim.new(0, 6)
+
+local DelayLbl = Instance.new("TextLabel")
+DelayLbl.Size = UDim2.new(1, -70, 1, 0)
+DelayLbl.Position = UDim2.new(0, 10, 0, 0)
+DelayLbl.BackgroundTransparency = 1
+DelayLbl.Font = Enum.Font.GothamMedium
+DelayLbl.Text = "Roll Delay (sec)"
+DelayLbl.TextColor3 = Theme.Text
+DelayLbl.TextSize = 11
+DelayLbl.TextXAlignment = Enum.TextXAlignment.Left
+DelayLbl.Parent = DelayRow
+
+local DelayBox = Instance.new("TextBox")
+DelayBox.Size = UDim2.new(0, 52, 0, 20)
+DelayBox.Position = UDim2.new(1, -58, 0.5, -10)
+DelayBox.BackgroundColor3 = Theme.Bg
+DelayBox.Font = Enum.Font.GothamBold
+DelayBox.Text = tostring(Config.Delay)
+DelayBox.TextColor3 = Theme.Accent
+DelayBox.TextSize = 11
+DelayBox.Parent = DelayRow
+Instance.new("UICorner", DelayBox).CornerRadius = UDim.new(0, 4)
+
+DelayBox.FocusLost:Connect(function()
+    local num = tonumber(DelayBox.Text)
+    if num and num >= 0.05 then
+        Config.Delay = num
+    else
+        DelayBox.Text = tostring(Config.Delay)
+    end
+end)
+
+--// STATUS & START BUTTON //--
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, 0, 0, 18)
+StatusLbl.BackgroundTransparency = 1
+StatusLbl.Font = Enum.Font.Gotham
+StatusLbl.Text = "Status: Ready"
+StatusLbl.TextColor3 = Theme.TextDim
+StatusLbl.TextSize = 11
+StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatusLbl.LayoutOrder = 16
+StatusLbl.Parent = ControlsScroll
+
+local StartBtn = Instance.new("TextButton")
+StartBtn.Size = UDim2.new(1, 0, 0, 32)
+StartBtn.BackgroundColor3 = Theme.Green
+StartBtn.Font = Enum.Font.GothamBold
+StartBtn.Text = "START AUTO-JELLY"
+StartBtn.TextColor3 = Theme.Bg
+StartBtn.TextSize = 12
+StartBtn.LayoutOrder = 17
+StartBtn.Parent = ControlsScroll
+Instance.new("UICorner", StartBtn).CornerRadius = UDim.new(0, 6)
+
+--// REFRESH HIVE UI //--
+function RefreshHiveUI()
+    local grid = scanHive()
+    local currentBees, unlockedSlots, missingBees = getHiveStatus()
+
+    HiveHeader.Text = string.format("HIVE SLOTS (%d / %d)", currentBees, unlockedSlots)
+    if missingBees > 0 then
+        MissingSlotStatusLbl.Text = string.format("Bees: %d / %d  |  Missing: %d", currentBees, unlockedSlots, missingBees)
+        MissingSlotStatusLbl.TextColor3 = Theme.Cyan
+    else
+        MissingSlotStatusLbl.Text = string.format("Bees: %d / %d  |  Hive Full!", currentBees, unlockedSlots)
+        MissingSlotStatusLbl.TextColor3 = Theme.Green
+    end
+
+    for x = 1, 5 do
+        for y = 1, 10 do
+            local key = getSlotKey(x, y)
+            local info = grid[x][y]
+            local ui = SlotButtons[x][y]
+            local isSelected = Config.SelectedSlots[key] == true
+
+            if info.bee then
+                ui.Button.Text = getShortBeeName(info.bee)
+                if checkTargetMatch(info) then
+                    ui.Button.BackgroundColor3 = Color3.fromRGB(35, 95, 55)
+                    ui.Button.TextColor3 = Theme.Green
+                elseif info.gifted then
+                    ui.Button.BackgroundColor3 = Color3.fromRGB(70, 60, 32)
+                    ui.Button.TextColor3 = Theme.Gifted
+                else
+                    ui.Button.BackgroundColor3 = Theme.Surface2
+                    ui.Button.TextColor3 = Theme.Text
+                end
+            elseif info.emptyUnlocked then
+                ui.Button.Text = "OPEN"
+                ui.Button.BackgroundColor3 = Theme.EmptySlot
+                ui.Button.TextColor3 = Theme.Cyan
+            else
+                ui.Button.Text = "LOCK"
+                ui.Button.BackgroundColor3 = Theme.Locked
+                ui.Button.TextColor3 = Theme.TextDim
+            end
+
+            if isSelected then
+                ui.Stroke.Color = Theme.Accent
+                ui.Stroke.Thickness = 2
+            else
+                ui.Stroke.Color = Theme.Border
+                ui.Stroke.Thickness = 1
+            end
+        end
+    end
+end
+
+ClearSlotsBtn.MouseButton1Click:Connect(function()
+    Config.SelectedSlots = {}
+    RefreshHiveUI()
+end)
+
+RefreshBtn.MouseButton1Click:Connect(function()
+    RefreshHiveUI()
+end)
+
+--// HATCH MISSING SLOTS ENGINE //--
+local function runHatchMissingSlots()
+    local eggName = Config.EmptySlotEgg
+    local currentBees, unlockedSlots, missingBees = getHiveStatus()
+    local emptySlots = getUnlockedEmptySlots()
+
+    if missingBees <= 0 or #emptySlots == 0 then
+        StatusLbl.Text = "Status: No missing hive slots!"
+        isHatchingEmptySlots = false
+        HatchEmptyBtn.Text = "HATCH MISSING SLOTS"
+        HatchEmptyBtn.BackgroundColor3 = Theme.Cyan
+        return
+    end
+
+    StatusLbl.Text = string.format("Status: Filling %d slot(s) with %s...", missingBees, eggName)
+
+    for _, slot in ipairs(emptySlots) do
+        if not isHatchingEmptySlots then break end
+
+        local curBees, unlSlots = getHiveStatus()
+        if curBees >= unlSlots then break end
+
+        if not ensureEggAvailable(eggName) then
+            StatusLbl.Text = "Status: Out of " .. eggName .. " Eggs!"
+            break
+        end
+
+        StatusLbl.Text = string.format("Status: Hatching %s Egg at (%d, %d)...", eggName, slot.x, slot.y)
+
+        local ok, count, success, newHC, newDisc, newUses = pcall(function()
+            return Events.ClientCall("ConstructHiveCellFromEgg", slot.x, slot.y, eggName, 1, false, nil)
+        end)
+
+        if ok and success then
+            Cache:Set({"Eggs", eggName}, count)
+            if newHC then Cache:Set("Honeycomb", newHC) end
+            if newDisc then Cache:Set("DiscoveredBees", newDisc) end
+            if newUses then Cache:Set({"Totals", "EggUses"}, newUses) end
+            RefreshHiveUI()
+        else
+            StatusLbl.Text = string.format("Status: Failed on (%d, %d)", slot.x, slot.y)
+        end
+
+        task.wait(math.max(0.25, Config.Delay))
+    end
+
+    isHatchingEmptySlots = false
+    HatchEmptyBtn.Text = "HATCH MISSING SLOTS"
+    HatchEmptyBtn.BackgroundColor3 = Theme.Cyan
+    RefreshHiveUI()
+
+    local finalBees, finalUnlocked, finalMissing = getHiveStatus()
+    if finalMissing == 0 then
+        StatusLbl.Text = string.format("Status: All %d slots filled!", finalUnlocked)
+    end
+end
+
+HatchEmptyBtn.MouseButton1Click:Connect(function()
+    isHatchingEmptySlots = not isHatchingEmptySlots
+    if isHatchingEmptySlots then
+        isRunning = false
+        currentSessionId += 1
+        StartBtn.Text = "START AUTO-JELLY"
+        StartBtn.BackgroundColor3 = Theme.Green
+
+        HatchEmptyBtn.Text = "STOP HATCHING"
+        HatchEmptyBtn.BackgroundColor3 = Theme.Red
+        task.spawn(runHatchMissingSlots)
+    else
+        HatchEmptyBtn.Text = "HATCH MISSING SLOTS"
+        HatchEmptyBtn.BackgroundColor3 = Theme.Cyan
+        StatusLbl.Text = "Status: Stopped"
+    end
+end)
+
+--// ROLLING ENGINE //--
+local function getSlotsToRoll()
+    local list = {}
+    for key, active in pairs(Config.SelectedSlots) do
+        if active then
+            local x, y = string.match(key, "^(%d+),(%d+)$")
+            if x and y then
+                table.insert(list, {x = tonumber(x), y = tonumber(y)})
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.y == b.y then return a.x < b.x end
+        return a.y < b.y
+    end)
+    return list
+end
+
+local function runAutoJelly(sessionId)
+    local slots = getSlotsToRoll()
+    if #slots == 0 then
+        StatusLbl.Text = "Status: Select slot(s) first!"
+        isRunning = false
+        StartBtn.Text = "START AUTO-JELLY"
+        StartBtn.BackgroundColor3 = Theme.Green
+        return
+    end
+
+    local totalUsed = 0
+    local eggName = Config.SelectedEgg
+
+    for _, slot in ipairs(slots) do
+        if not isRunning or currentSessionId ~= sessionId then break end
+
+        while isRunning and currentSessionId == sessionId do
+            local grid = scanHive()
+            local cell = grid[slot.x][slot.y]
+
+            if checkTargetMatch(cell) then
+                break
+            end
+
+            if not ensureEggAvailable(eggName) then
+                StatusLbl.Text = "Status: Out of " .. eggName .. "!"
+                isRunning = false
+                break
+            end
+
+            totalUsed += 1
+            StatusLbl.Text = string.format("Status: (%d,%d) | Used: %d", slot.x, slot.y, totalUsed)
+
+            local ok, count, success, newHC, newDisc, newUses = pcall(function()
+                return Events.ClientCall("ConstructHiveCellFromEgg", slot.x, slot.y, eggName, 1, Config.UseUntil, nil)
+            end)
+
+            if ok and success then
+                Cache:Set({"Eggs", eggName}, count)
+                if newHC then Cache:Set("Honeycomb", newHC) end
+                if newDisc then Cache:Set("DiscoveredBees", newDisc) end
+                if newUses then Cache:Set({"Totals", "EggUses"}, newUses) end
+            end
+
+            RefreshHiveUI()
+            task.wait(Config.Delay)
+        end
+    end
+
+    if currentSessionId == sessionId then
+        isRunning = false
+        StartBtn.Text = "START AUTO-JELLY"
+        StartBtn.BackgroundColor3 = Theme.Green
+        StatusLbl.Text = "Status: Done! Used: " .. totalUsed
+        RefreshHiveUI()
+    end
+end
+
+StartBtn.MouseButton1Click:Connect(function()
+    isRunning = not isRunning
+    currentSessionId += 1
+    if isRunning then
+        isHatchingEmptySlots = false
+        HatchEmptyBtn.Text = "HATCH MISSING SLOTS"
+        HatchEmptyBtn.BackgroundColor3 = Theme.Cyan
+
+        StartBtn.Text = "STOP AUTO-JELLY"
+        StartBtn.BackgroundColor3 = Theme.Red
+        local sid = currentSessionId
+        task.spawn(function()
+            runAutoJelly(sid)
+        end)
+    else
+        StartBtn.Text = "START AUTO-JELLY"
+        StartBtn.BackgroundColor3 = Theme.Green
+        StatusLbl.Text = "Status: Stopped"
+    end
+end)
+
+-- Initial Scan
+RefreshHiveUI()
