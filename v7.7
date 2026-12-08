@@ -1,0 +1,2451 @@
+--=====================================================================
+-- TEST SIMULATOR — Build Hive v7.7 (Exact 100 RJ Keeper + 24/7 Auto Feed + Smart Craft)
+--=====================================================================
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local Workspace         = game:GetService("Workspace")
+local HttpService       = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then warn("[Test Simulator] no LocalPlayer"); return end
+
+if _G.__TEST_SIMULATOR_CLEANUP then pcall(_G.__TEST_SIMULATOR_CLEANUP) end
+if _G.__TEST_SIMULATOR_GUI then pcall(function() _G.__TEST_SIMULATOR_GUI:Destroy() end); _G.__TEST_SIMULATOR_GUI = nil end
+local INSTANCE_ID = HttpService:GenerateGUID(false)
+_G.__TEST_SIMULATOR_INSTANCE = INSTANCE_ID
+
+local CONFIG = {
+    HUB_NAME="Test Simulator", REFRESH_INTERVAL=1, REQUEST_COOLDOWN=0.75,
+    MAX_AMOUNT=1000000, MAX_BLENDER_COUNT=100000,
+    WINDOW_SIZE=UDim2.fromOffset(502,269), WINDOW_POSITION=UDim2.fromOffset(128,139),
+    CONSOLE_SIZE=UDim2.fromOffset(250,269),
+    TITLE_HEIGHT=32, STATUS_HEIGHT=20, SIDEBAR_WIDTH=108, CONTENT_GAP=8,
+    ROYAL_JELLY_AMOUNTS={1,10,100,500,1000}, TICKET_AMOUNTS={1,10,100,500},
+    DIAMOND_EGG_TICKET_COST=400, GIFTED_TYPES_TOTAL=50,
+    BUILD_TICK_INTERVAL = 0.3,
+    BASIC_EGG_HONEY_COST = 10000000,
+    HIVE_KEEPER_EXACT_RJ = 100,
+    DEFAULT_KEEP_MOON_CHARM = 4000,
+    DEFAULT_TREAT_BATCH = 1000,
+    MOON_CHARM_BATCH = 10,
+}
+
+local function tryRequire(name, timeout)
+    local ok, mod = pcall(function()
+        local m = ReplicatedStorage:WaitForChild(name, timeout or 10)
+        if not m then return nil end
+        return require(m)
+    end)
+    if ok then return mod end
+    warn("[Test Simulator] could not require "..name); return nil
+end
+local function tryRequirePath(pathStr, timeout)
+    local parts = {}; for p in pathStr:gmatch("[^%.]+") do parts[#parts+1]=p end
+    local ok, mod = pcall(function()
+        local cur = ReplicatedStorage
+        for _, p in ipairs(parts) do cur = cur:WaitForChild(p, timeout or 5); if not cur then return nil end end
+        return require(cur)
+    end)
+    if ok then return mod end; return nil
+end
+
+local Cache          = tryRequire("ClientStatCache")
+local StatTools      = tryRequire("StatTools")
+local HoneycombTools = tryRequire("HoneycombTools")
+local StatReqs       = tryRequire("StatReqs")
+local ItemPackages   = tryRequire("ItemPackages")
+local EggTypes       = tryRequire("EggTypes")
+local StatModifiers  = tryRequire("StatModifiers")
+local BlenderRecipes = tryRequire("BlenderRecipes")
+local Events         = tryRequire("Events")
+local OsTime         = tryRequire("OsTime")
+local BuffTile       = tryRequirePath("Gui.TileDisplay.BuffTile", 5)
+local Quests         = tryRequire("Quests")
+local NPCs           = tryRequire("NPCs")
+local BeeTypes       = tryRequire("BeeTypes")
+
+local function nowPlaytime()
+    local stats = Cache and Cache:Get(); if not stats then return nil end
+    local osNow = OsTime and OsTime() or os.time()
+    if not stats.LoadTime then return nil end
+    return (stats.PlaytimeAtLoad or 0) + (stats.OfflineProgressTime or 0) + (osNow - stats.LoadTime)
+end
+
+local HONEY = "Honey"
+local ITEM_TYPES = {
+    ["Royal Jelly"]="RoyalJelly",["Gumdrops"]="Gumdrops",["Red Extract"]="RedExtract",
+    ["Blue Extract"]="BlueExtract",["Enzymes"]="Enzymes",["Oil"]="Oil",["Glue"]="Glue",
+    ["Glitter"]="Glitter",["Tickets"]="Ticket",["Strawberry"]="Strawberry",["Blueberry"]="Blueberry",
+    ["Pineapple"]="Pineapple",["Sunflower Seed"]="SunflowerSeed",["Moon Charm"]="MoonCharm",
+    ["Treat"]="Treat",["Magic Bean"]="MagicBean",["Coconut"]="Coconut",["Neonberry"]="Neonberry",
+    ["Honeysuckle"]="Honeysuckle",["Bitterberry"]="Bitterberry",["Whirligig"]="Whirligig",
+    ["Star Jelly"]="StarJelly",["Purple Potion"]="PurplePotion",["Tropical Drink"]="TropicalDrink",
+    ["Super Smoothie"]="SuperSmoothie",["Soft Wax"]="SoftWax",["Hard Wax"]="HardWax",
+    ["Caustic Wax"]="CausticWax",["Swirled Wax"]="SwirledWax",["Field Dice"]="FieldDice",
+    ["Smooth Dice"]="SmoothDice",["Loaded Dice"]="LoadedDice",["Turpentine"]="Turpentine",
+    ["Basic Egg"]="Basic",["Silver Egg"]="Silver",["Gold Egg"]="Gold",["Diamond Egg"]="Diamond",
+    ["Stinger"]="Stinger",["Spirit Petal"]="SpiritPetal",
+    ["Comforting Vial"]="ComfortingVial",["Refreshing Vial"]="RefreshingVial",
+    ["Motivating Vial"]="MotivatingVial",["Invigorating Vial"]="InvigoratingVial",
+    ["Music Bee Jelly"]="MusicBeeJelly",["Carpenter Bee Jelly"]="CarpenterBeeJelly",
+    ["Baby Bee Jelly"]="BabyBeeJelly",["Diamond Bee Jelly"]="DiamondBeeJelly",
+    ["Shy Bee Jelly"]="ShyBeeJelly",["Ninja Bee Jelly"]="NinjaBeeJelly",
+    ["Photon Bee Egg"]="PhotonBee",["Tabby Bee Egg"]="TabbyBee",
+    ["Vicious Bee Egg"]="ViciousBee",["Festive Bee Egg"]="FestiveBee",
+    ["Gummy Bee Egg"]="GummyBee",["Cobalt Bee Egg"]="CobaltBee",
+    ["Crimson Bee Egg"]="CrimsonBee",["Puppy Bee Egg"]="PuppyBee",
+    ["Bear Bee Egg"]="BearBee",["Windy Bee Egg"]="WindyBee",["Digital Bee Egg"]="DigitalBee",
+}
+local EVENT_BEE_EGGS = {
+    {itemId="PhotonBee",  beeType="Photon",  label="Photon"},
+    {itemId="TabbyBee",   beeType="Tabby",   label="Tabby"},
+    {itemId="ViciousBee", beeType="Vicious", label="Vicious"},
+    {itemId="FestiveBee", beeType="Festive", label="Festive"},
+    {itemId="GummyBee",   beeType="Gummy",   label="Gummy"},
+    {itemId="CobaltBee",  beeType="Cobalt",  label="Cobalt"},
+    {itemId="CrimsonBee", beeType="Crimson", label="Crimson"},
+    {itemId="PuppyBee",   beeType="Puppy",   label="Puppy"},
+    {itemId="BearBee",    beeType="Bear",    label="Bear"},
+    {itemId="WindyBee",   beeType="Windy",   label="Windy"},
+    {itemId="DigitalBee", beeType="Digital", label="Digital"},
+}
+local INVENTORY_FILTER = {
+    "Basic Egg","Silver Egg","Gold Egg","Diamond Egg","Tickets","Treat","Moon Charm","Comforting Vial","Refreshing Vial","Motivating Vial",
+    "Invigorating Vial","Coconut","Tropical Drink","Star Treat","Glue","Royal Jelly","Star Jelly",
+    "Magic Bean","Music Bee Jelly","Carpenter Bee Jelly","Baby Bee Jelly","Diamond Bee Jelly","Shy Bee Jelly","Ninja Bee Jelly",
+    "Photon Bee Egg","Tabby Bee Egg","Vicious Bee Egg","Festive Bee Egg",
+}
+local TYPE_TO_DISPLAY = {}; for d,t in pairs(ITEM_TYPES) do TYPE_TO_DISPLAY[t]=d end
+
+local GEARS = {
+    { id="DiamondMask", name="Diamond Mask", aliases={"Diamond Mask"},
+      requirements={{HONEY,5000000000},{"BlueExtract",250},{"Oil",150},{"Glitter",100},{"Diamond",5},{"ComfortingVial",1}}},
+    { id="PetalBelt", name="Petal Belt", aliases={"Petal Belt"},
+      requirements={{HONEY,15000000000},{"SpiritPetal",1},{"StarJelly",25},{"Glitter",50},{"Glue",100}}},
+    { id="CrimsonGuard", name="Crimson Guard", aliases={"Crimson Guard"},
+      requirements={{HONEY,200000000},{"RedExtract",100},{"Stinger",100},{"Oil",50},{"Glitter",25}}},
+    { id="CobaltGuard", name="Cobalt Guard", aliases={"Cobalt Guard"},
+      requirements={{HONEY,200000000},{"BlueExtract",100},{"Stinger",100},{"Enzymes",50},{"Glitter",25}}},
+}
+local RECIPE_TYPES = {
+    "RedExtract","BlueExtract","Glue","Enzymes","Oil","Gumdrops","MoonCharm","Glitter",
+    "StarJelly","TropicalDrink","PurplePotion","SuperSmoothie","SoftWax","HardWax",
+    "CausticWax","SwirledWax","FieldDice","SmoothDice","LoadedDice","Turpentine",
+}
+local EGGS = {
+    {key="Silver",name="Silver Egg",cost=50,typeId="Silver"},
+    {key="Gold",name="Gold Egg",cost=100,typeId="Gold"},
+    {key="Diamond",name="Diamond Egg",cost=400,typeId="Diamond"},
+    {key="StarTreat",name="Star Treat",cost=1000,typeId="StarTreat"},
+}
+local SPIRIT_BEAR_QUEST_NAMES = {
+    "Spirit's Starter","The First Offering","Rules of The Road","QR Quest","Pleasant Pastimes",
+    "Nature's Lessons","The Gifts Of Life","Out-Questing Questions","Forcefully Friendly","Sway Away",
+}
+local SPIRIT_BEAR_QUEST_DATA = {
+    ["Spirit's Starter"]={number=1,requirements={"Collect 20,000,000 White Pollen.","Collect 50,000,000 Pollen from the Mountain Top Field.","Collect 10,000,000 Pollen from the Dandelion Field.","Collect 1,000,000 Goo from White Flowers.","Collect 300 Honey Tokens.","Collect 100 Sunflower Seed Tokens."}},
+    ["The First Offering"]={number=2,requirements={"Collect 30,000,000 White Pollen.","Collect 30,000,000 Pollen from the Pumpkin Patch.","Collect 30,000,000 Pollen from the Clover Field.","Collect 2,000,000 Goo from Blue Flowers.","Collect 100 Blueberry Tokens.","Collect 25 Inspire Tokens.","Donate 1 Cloud Vial to the Wind Shrine."}},
+    ["Rules of The Road"]={number=3,requirements={"Collect 40,000,000 White Pollen.","Collect 40,000,000 Pollen from the Pineapple Patch.","Collect 40,000,000 Pollen from the Rose Field.","Collect 3,000,000 Goo from Red Flowers.","Collect 150 Strawberry Tokens.","Collect 50 Tokens from Leaves.","Donate 100 Sunflower Seeds to the Wind Shrine."}},
+    ["QR Quest"]={number=4,requirements={"Collect 50,000,000 White Pollen.","Collect 50,000,000 Pollen from the Bamboo Field.","Collect 30,000,000 Pollen from the Spider Field.","Collect 6,000,000 Goo.","Collect 5 Gumdrops Tokens.","Collect 25 Tokens from Sparkles.","Donate 150 Blueberries to the Wind Shrine."}},
+    ["Pleasant Pastimes"]={number=5,requirements={"Earn 15 Ace Badges.","Collect 60,000,000 White Pollen.","Collect 80,000,000 Pollen from the Pepper Patch.","Collect 30,000,000 Pollen from the Sunflower Field.","Collect 4,000,000 Goo from White Flowers.","Collect 500 Honey Tokens.","Share 50 Jelly Bean Tokens.","Match 5 Pairs in Memory Match Games."}},
+    ["Nature's Lessons"]={number=6,requirements={"Earn 1 Master Badge.","Collect 80,000,000 White Pollen.","Collect 100,000,000 Pollen from the Pine Tree Forest.","Collect 50,000,000 Pollen from the Mushroom Field.","Collect 10,000,000 Goo from Blue Flowers.","Use 1 Magic Bean.","Feed 250 Blueberries to your Bees.","Collect 25 Moon Charm Tokens.","Donate 250 Sunflower Seeds to the Wind Shrine."}},
+    ["The Gifts Of Life"]={number=7,requirements={"Earn 2 Master Badges.","Collect 100,000,000 White Pollen.","Collect 120,000,000 Pollen from the Cactus Field.","Collect 80,000,000 Pollen from the Strawberry Field.","Collect 3,000,000 Goo from the Dandelion Field.","Collect 50 Inspire Tokens.","Collect 100 Tokens from Festive Gifts.","Collect 300 Treat Tokens.","Collect 10 Royal Jelly Tokens.","Donate 300 Pineapples to the Wind Shrine."}},
+    ["Out-Questing Questions"]={number=8,requirements={"Earn 4 Master Badges.","Collect 120,000,000 White Pollen.","Collect 100,000,000 Pollen from the Pumpkin Patch.","Collect 80,000,000 Pollen from the Blue Flower Field.","Collect 25,000,000 Goo.","Collect 200 Pineapple Tokens.","Collect 80 Tokens from Sparkles.","Donate 5 Oils to the Wind Shrine.","Match 10 Pairs in Memory Match Games.","Play Memory Match."}},
+    ["Forcefully Friendly"]={number=9,requirements={"Earn 6 Master Badges.","Collect 140,000,000 White Pollen.","Collect 160,000,000 Pollen from the Rose Field.","Collect 60,000,000 Pollen from the Pineapple Patch.","Collect 20,000,000 Pollen from the Stump Field.","Collect 15,000,000 Goo from Red Flowers.","Use 10 Field Dice.","Feed 500 Treats to your Bees.","Complete 1 Polar Bear Quest.","Collect 200 Tokens from Sprouts.","Donate 3 Blue Extracts to the Wind Shrine.","Donate 3 Red Extracts to the Wind Shrine."}},
+    ["Sway Away"]={number=10,requirements={"Earn 10 Master Badges.","Collect 150,000,000 White Pollen.","Collect 150,000,000 Pollen from the Mountain Top Field.","Collect 50,000,000 Pollen from the Clover Field.","Collect 50,000,000 Pollen from the Sunflower Field.","Collect 20,000,000 Goo from White Flowers.","Collect 250 Tokens from Wild Windy Bee.","Share 100 Jelly Bean Tokens.","Donate 5 Red Extracts to the Wind Shrine.","Donate 5 Blue Extracts to the Wind Shrine."}},
+}
+local function normalizeQuestName(s)
+    if type(s) ~= "string" then return "" end
+    return (s:gsub("[^%w]",""):lower())
+end
+local SPIRIT_BEAR_QUEST_NORMALIZED, SPIRIT_BEAR_QUEST_BY_INDEX = {}, {}
+for i, name in ipairs(SPIRIT_BEAR_QUEST_NAMES) do
+    SPIRIT_BEAR_QUEST_NORMALIZED[normalizeQuestName(name)] = i
+    SPIRIT_BEAR_QUEST_BY_INDEX[i] = name
+end
+
+local Recipe = {}
+function Recipe.getInternal(d) if not BlenderRecipes then return nil end
+    if BlenderRecipes.Get(d) then return d end; return ITEM_TYPES[d] end
+function Recipe.getData(d) local k = Recipe.getInternal(d); return k and BlenderRecipes.Get(k) end
+function Recipe.display(i) if type(i) ~= "string" then return tostring(i) end; return TYPE_TO_DISPLAY[i] or i end
+local function rjCostFor(internalType, qty, depth)
+    depth = depth or 0
+    if qty <= 0 or depth > 6 then return 0 end
+    if internalType == "RoyalJelly" then return qty end
+    local recipe = BlenderRecipes and BlenderRecipes.Get(internalType)
+    if not recipe then return 0 end
+    local total = 0
+    for _, ing in ipairs(recipe.Ingredients) do total = total + rjCostFor(ing.Type, ing.Amount * qty, depth + 1) end
+    return total
+end
+
+local function new(class, props, parent)
+    local inst = Instance.new(class)
+    for k, v in pairs(props or {}) do inst[k] = v end
+    if parent then inst.Parent = parent end
+    return inst
+end
+local function corner(gui, r) return new("UICorner", {CornerRadius=UDim.new(0,r or 6)}, gui) end
+local function stroke(gui, color, thickness, transparency)
+    return new("UIStroke", {Color=color, Thickness=thickness or 1,
+        Transparency=transparency or 0, ApplyStrokeMode=Enum.ApplyStrokeMode.Border}, gui)
+end
+local function formatExact(n)
+    if type(n) ~= "number" then return "Unavailable" end
+    local s = tostring(math.floor(n)); local k
+    repeat s, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2") until k == 0
+    return s
+end
+local function clampWindowPosition(x, y)
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280,720)
+    return math.clamp(x,0,math.max(0,vp.X-CONFIG.WINDOW_SIZE.X.Offset)),
+           math.clamp(y,0,math.max(0,vp.Y-CONFIG.WINDOW_SIZE.Y.Offset))
+end
+
+--=====================================================================
+-- 5. STATE & CONSOLE LOGGER
+--=====================================================================
+local State = {
+    running=true,
+    autoBuyRJ={DiamondMask=false,PetalBelt=false,CrimsonGuard=false,CobaltGuard=false},
+    autoBuyDiamondEgg=false, autoMagicBean=false, autoFieldDice=false, autoSpeedUp=false,
+    autoFillAndHatch=false, autoStarJelly=false, autoHiveKeeper=false,
+    autoFeedMoonCharm=false, autoFeedTreat=false,
+    keepMoonCharm=CONFIG.DEFAULT_KEEP_MOON_CHARM,
+    treatBatchAmount=CONFIG.DEFAULT_TREAT_BATCH,
+    autoSmartCraft=false,
+    selectedRJ=1, selectedTicket=1, recipeIndex=1, recipeQty=1, blenderQty=1,
+    currentPage="Dashboard", pending={}, lastRequest={},
+    statusText="Ready.", statusKind="info", connections={},
+}
+
+local UI
+local C
+local JellySettings
+local ConsoleLog = {entries={}, maxEntries=65, lastMsg=nil, lastMsgAt=0}
+
+local function logConsole(msg, kind)
+    if not msg or msg == "" then return end
+    local now = os.clock()
+    if msg == ConsoleLog.lastMsg and (now - ConsoleLog.lastMsgAt) < 2.5 then return end
+    ConsoleLog.lastMsg = msg
+    ConsoleLog.lastMsgAt = now
+    local stamp = os.date("%H:%M:%S")
+    table.insert(ConsoleLog.entries, {time=stamp, text=tostring(msg), kind=kind or "info"})
+    while #ConsoleLog.entries > ConsoleLog.maxEntries do
+        table.remove(ConsoleLog.entries, 1)
+    end
+    if UI and UI.refreshConsole then
+        pcall(UI.refreshConsole)
+    end
+end
+
+local function setStatus(text, kind)
+    State.statusText = text; State.statusKind = kind or "info"
+    if UI and UI.statusLabel then
+        local map = {info=UI.COLORS.muted,good=UI.COLORS.green,warn=UI.COLORS.gold,error=UI.COLORS.red}
+        UI.statusLabel.Text = text; UI.statusLabel.TextColor3 = map[kind or "info"] or UI.COLORS.muted
+    end
+    logConsole(text, kind)
+end
+local function countOnToggles()
+    local n = 0
+    for _, v in pairs(State.autoBuyRJ) do if v then n = n + 1 end end
+    if State.autoBuyDiamondEgg then n = n + 1 end
+    if State.autoMagicBean then n = n + 1 end
+    if State.autoFieldDice then n = n + 1 end
+    if State.autoSpeedUp then n = n + 1 end
+    if State.autoFillAndHatch then n = n + 1 end
+    if State.autoStarJelly then n = n + 1 end
+    if State.autoHiveKeeper then n = n + 1 end
+    if State.autoFeedMoonCharm then n = n + 1 end
+    if State.autoFeedTreat then n = n + 1 end
+    if State.autoSmartCraft then n = n + 1 end
+    return n
+end
+
+--=====================================================================
+-- 6. INVENTORY / HONEY / OWNERSHIP
+--=====================================================================
+local Inventory = {}
+local function rawEggCount(t)
+    local s = Cache and Cache:Get(); if not s or not s.Eggs then return nil end
+    return s.Eggs[t] or 0
+end
+function Inventory.get(d)
+    if d == HONEY then return nil end
+    return rawEggCount(ITEM_TYPES[d] or d)
+end
+function Inventory.isAvailable()
+    local s = Cache and Cache:Get(); return s ~= nil and s.Eggs ~= nil
+end
+local function getCurrentHoney()
+    local cs = LocalPlayer:FindFirstChild("CoreStats"); if not cs then return nil end
+    local h = cs:FindFirstChild("Honey"); if not h then return nil end
+    if h:IsA("ValueBase") then return h.Value end
+    local ok, a = pcall(function() return h:GetAttribute("Value") end)
+    if ok and type(a) == "number" then return a end
+    return nil
+end
+local function getGiftedTypesDiscovered()
+    if not StatTools or not Cache then return nil end
+    local s = Cache:Get(); if not s then return nil end
+    local ok, val = pcall(function() return StatTools.GetDiscoveredGiftedTypesCount(s) end)
+    if ok and type(val) == "number" then return val end
+    return nil
+end
+local Ownership = {}
+local function ownsStats(name) local s = Cache and Cache:Get()
+    return s and s.Accessories and s.Accessories[name] ~= nil end
+local function ownsBuffs(name)
+    if not StatModifiers then return false end
+    local s = Cache and Cache:Get(); if not s then return false end
+    local ok, m = pcall(function() return StatModifiers.GetModsBySource(s, name) end)
+    return ok and m and #m > 0
+end
+local function ownsIP(name)
+    if not ItemPackages then return false end
+    local s = Cache and Cache:Get(); if not s then return false end
+    local ok, r = pcall(function() return ItemPackages.PlayerHas({Category="Accessories",Type=name}, s) end)
+    return ok and r
+end
+function Ownership.owns(g)
+    for _, a in ipairs(g.aliases) do if ownsStats(a) or ownsBuffs(a) or ownsIP(a) then return true end end
+    return false
+end
+local function findGear(id) for _, g in ipairs(GEARS) do if g.id == id then return g end end end
+
+--=====================================================================
+-- 7. NETWORK
+--=====================================================================
+local Network = {}
+local function getItemPackageRemote()
+    local e = ReplicatedStorage:FindFirstChild("Events"); if not e then return nil end
+    local r = e:FindFirstChild("ItemPackageEvent")
+    if r and (r:IsA("RemoteFunction") or r:IsA("RemoteEvent")) then return r end
+    return nil
+end
+local function sendPurchase(typeId, amount)
+    if not typeId then return false, "item identifier not verified" end
+    if type(amount) ~= "number" or amount <= 0 then return false, "invalid amount" end
+    amount = math.floor(amount)
+    if amount > CONFIG.MAX_AMOUNT then return false, "amount exceeds MAX_AMOUNT" end
+    local remote = getItemPackageRemote(); if not remote then return false, "Events.ItemPackageEvent not found" end
+    local payload = {Type=typeId, Category="Eggs", Amount=amount}
+    if remote:IsA("RemoteFunction") then
+        local ok, ok2, err = pcall(function() return remote:InvokeServer("Purchase", payload) end)
+        if not ok then return false, tostring(ok2) end
+        return ok2 == true, ok2 == true and "confirmed" or tostring(err or ok2)
+    else
+        local ok, err = pcall(function() remote:FireServer("Purchase", payload) end)
+        if not ok then return false, tostring(err) end
+        return true, "sent"
+    end
+end
+function Network.purchase(key, typeId, amount)
+    local t = os.clock(); local last = State.lastRequest[key] or -math.huge
+    if t - last < CONFIG.REQUEST_COOLDOWN then
+        return false, string.format("cooldown %.2fs", CONFIG.REQUEST_COOLDOWN - (t - last))
+    end
+    if State.pending[key] then return false, "request already pending" end
+    State.lastRequest[key] = t
+    State.pending[key] = {startedAt=t, requested=amount, preCount=Inventory.get(key)}
+    local ok, msg = sendPurchase(typeId, amount)
+    if not ok then State.pending[key] = nil end
+    return ok, msg
+end
+local function resolvePending()
+    local t = os.clock()
+    for key, info in pairs(State.pending) do
+        local cur = Inventory.get(key)
+        if cur ~= nil and info.preCount ~= nil and cur > info.preCount then
+            State.pending[key] = nil
+            setStatus(string.format("%s confirmed (+%d)", key, cur - info.preCount), "good")
+        elseif t - info.startedAt > 6 then
+            State.pending[key] = nil
+            setStatus(string.format("%s unconfirmed", key), "warn")
+        end
+    end
+end
+
+--=====================================================================
+-- 8. BLENDER
+--=====================================================================
+local Blender = {}
+function Blender.getState() return Cache and Cache:Get("BlenderState") end
+function Blender.progress()
+    local state = Blender.getState(); if not state or not state.Recipe then return nil end
+    local recipe = BlenderRecipes and BlenderRecipes.Get(state.Recipe); if not recipe then return nil end
+    local nowP = nowPlaytime(); if not nowP then return nil end
+    local elapsed = nowP - (state.StartTime or nowP)
+    local total = state.Count * recipe.Time
+    local progress = math.clamp(elapsed / total, 0, 1)
+    local acpt = recipe.AutoCompletePerTicket or 1
+    local completed = math.floor(math.floor(progress * state.Count) / acpt) * acpt
+    local tickets = math.ceil((state.Count - completed) / acpt)
+    return {recipe=state.Recipe, display=Recipe.display(state.Recipe), count=state.Count,
+        remaining=math.max(0,total-elapsed), progress=progress,
+        completed=math.floor(progress*state.Count), tickets=math.max(0,tickets)}
+end
+function Blender.placeOrder(internalRecipe, count)
+    if not Events then return false, "Events module not loaded" end
+    local ok, res = pcall(function()
+        return Events.ClientCall("BlenderCommand","PlaceOrder",{Recipe=internalRecipe,Count=count})
+    end)
+    if not ok then return false, tostring(res) end
+    if not res then return false, "rejected" end
+    pcall(function() Cache:Set("BlenderState", res) end)
+    return true, "order placed"
+end
+function Blender.stopOrder()
+    if not Events then return false, "Events module not loaded" end
+    local ok, err = pcall(function() Events.ClientCall("BlenderCommand","StopOrder") end)
+    if not ok then return false, tostring(err) end
+    pcall(function() Cache:Set("BlenderState", nil) end)
+    return true, "stopped"
+end
+function Blender.speedUp()
+    if not Events then return false, "Events module not loaded" end
+    local ok, err = pcall(function() Events.ClientCall("BlenderCommand","SpeedUpOrder") end)
+    if not ok then return false, tostring(err) end
+    return true, "speed-up requested"
+end
+
+-- Returns map of items currently being crafted in Blender so Gear Reqs deducts them
+local function getInFlightBlenderCounts()
+    local map = {}
+    local st = Blender.getState()
+    if st and type(st.Recipe) == "string" and type(st.Count) == "number" and st.Count > 0 then
+        map[st.Recipe] = (map[st.Recipe] or 0) + st.Count
+    end
+    return map
+end
+
+--=====================================================================
+-- 9. AUTO BUY COMPUTATION & SMART AUTO CRAFT
+--=====================================================================
+local AutoBuy = {}
+function AutoBuy.computeRJForGear(gear)
+    local cur = Inventory.get("RoyalJelly") or 0; local total = 0
+    local craftingMap = getInFlightBlenderCounts()
+    for _, req in ipairs(gear.requirements) do
+        local t, amount = req[1], req[2]
+        if t == HONEY then
+        elseif t == "RoyalJelly" then total = total + amount
+        else
+            local have = (Inventory.get(t) or 0) + (craftingMap[t] or 0)
+            local short = math.max(0, amount - have)
+            if short > 0 then total = total + rjCostFor(t, short) end
+        end
+    end
+    return math.max(0, total - cur)
+end
+function AutoBuy.computeDiamondEggMissing()
+    local dm = findGear("DiamondMask"); if not dm or Ownership.owns(dm) then return 0 end
+    return math.max(0, 5 - (Inventory.get("Diamond") or 0))
+end
+function AutoBuy.computeTotalMissingGlitter()
+    local anyActive = false; local totalReq = 0
+    local craftingMap = getInFlightBlenderCounts()
+    for _, gear in ipairs(GEARS) do
+        if State.autoBuyRJ[gear.id] and not Ownership.owns(gear) then
+            anyActive = true
+            for _, req in ipairs(gear.requirements) do
+                if req[1] == "Glitter" then totalReq = totalReq + req[2] end
+            end
+        end
+    end
+    if not anyActive then return 0 end
+    local effectiveGlitter = (Inventory.get("Glitter") or 0) + (craftingMap["Glitter"] or 0)
+    return math.max(0, totalReq - effectiveGlitter)
+end
+function AutoBuy.computeMagicBeansToPurchase()
+    local mg = AutoBuy.computeTotalMissingGlitter(); if mg <= 0 then return 0 end
+    return math.max(0, mg - (Inventory.get("MagicBean") or 0))
+end
+function AutoBuy.compute()
+    local perGear, gearStates = {}, {}
+    local craftingMap = getInFlightBlenderCounts()
+    for _, gear in ipairs(GEARS) do
+        local owned = Ownership.owns(gear); gearStates[gear.id] = owned
+        perGear[gear.id] = {gear=gear, owned=owned, rjMissing=owned and 0 or AutoBuy.computeRJForGear(gear)}
+    end
+    return {perGear=perGear, gearStates=gearStates, diamondMissing=AutoBuy.computeDiamondEggMissing(), craftingMap=craftingMap}
+end
+
+local SmartCraft = {
+    status = "Off",
+    lastAttemptAt = 0,
+    pauseUntil = 0,
+    failStreak = 0,
+    COOLDOWN = 2.0,
+}
+
+local function getMaxCraftableAmount(internalType)
+    if not BlenderRecipes then return 0 end
+    local recipe = BlenderRecipes.Get(internalType)
+    if not recipe or type(recipe.Ingredients) ~= "table" or #recipe.Ingredients == 0 then return 0 end
+    local maxCan = math.huge
+    for _, ing in ipairs(recipe.Ingredients) do
+        local have = Inventory.get(ing.Type) or 0
+        local perUnit = ing.Amount or 1
+        if perUnit > 0 then
+            maxCan = math.min(maxCan, math.floor(have / perUnit))
+        end
+    end
+    if maxCan == math.huge or maxCan < 0 then return 0 end
+    return maxCan
+end
+
+local function findNextSmartCraftTarget()
+    if not BlenderRecipes then return nil, 0 end
+    local craftingMap = getInFlightBlenderCounts()
+    local neededTotals = {}
+    local orderedItems = {}
+
+    for _, gear in ipairs(GEARS) do
+        if not Ownership.owns(gear) then
+            for _, req in ipairs(gear.requirements) do
+                local itemType, reqAmt = req[1], req[2]
+                if itemType ~= HONEY and itemType ~= "RoyalJelly" and BlenderRecipes.Get(itemType) then
+                    if not neededTotals[itemType] then
+                        neededTotals[itemType] = 0
+                        orderedItems[#orderedItems+1] = itemType
+                    end
+                    neededTotals[itemType] = neededTotals[itemType] + reqAmt
+                end
+            end
+        end
+    end
+
+    -- Pass 1: Direct missing craftable gear items
+    for _, itemType in ipairs(orderedItems) do
+        local have = Inventory.get(itemType) or 0
+        local crafting = craftingMap[itemType] or 0
+        local missing = math.max(0, neededTotals[itemType] - (have + crafting))
+        if missing > 0 then
+            local maxCan = getMaxCraftableAmount(itemType)
+            if maxCan >= 1 then
+                local toCraft = math.min(missing, maxCan, CONFIG.MAX_BLENDER_COUNT)
+                return itemType, toCraft
+            end
+        end
+    end
+
+    -- Pass 2: Craftable sub-ingredients for missing gear items (e.g. MoonCharm for Glitter, Glitter for StarJelly)
+    for _, itemType in ipairs(orderedItems) do
+        local have = Inventory.get(itemType) or 0
+        local crafting = craftingMap[itemType] or 0
+        local missingParent = math.max(0, neededTotals[itemType] - (have + crafting))
+        if missingParent > 0 then
+            local recipe = BlenderRecipes.Get(itemType)
+            if recipe and type(recipe.Ingredients) == "table" then
+                for _, ing in ipairs(recipe.Ingredients) do
+                    if BlenderRecipes.Get(ing.Type) then
+                        local subNeedTotal = ing.Amount * missingParent
+                        local subHave = (Inventory.get(ing.Type) or 0) + (craftingMap[ing.Type] or 0)
+                        local subMissing = math.max(0, subNeedTotal - subHave)
+                        if subMissing > 0 then
+                            local maxCanSub = getMaxCraftableAmount(ing.Type)
+                            if maxCanSub >= 1 then
+                                local toCraftSub = math.min(subMissing, maxCanSub, CONFIG.MAX_BLENDER_COUNT)
+                                return ing.Type, toCraftSub
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return nil, 0
+end
+
+function SmartCraft.tick()
+    if not State.autoSmartCraft then
+        SmartCraft.status = "Off"
+        return
+    end
+    if not State.running or _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    local now = os.clock()
+    if now < SmartCraft.pauseUntil then
+        SmartCraft.status = string.format("Paused (%.0fs)", SmartCraft.pauseUntil - now)
+        return
+    end
+
+    local activeProg = Blender.progress()
+    if activeProg then
+        SmartCraft.status = string.format("Waiting: Blender crafting %s (%d/%d)", activeProg.display, activeProg.completed, activeProg.count)
+        return
+    end
+
+    local targetItem, craftQty = findNextSmartCraftTarget()
+    if not targetItem or craftQty <= 0 then
+        SmartCraft.status = "Idle (no craftable missing items right now)"
+        return
+    end
+
+    if now - SmartCraft.lastAttemptAt < SmartCraft.COOLDOWN then return end
+    SmartCraft.lastAttemptAt = now
+
+    local dispName = Recipe.display(targetItem)
+    SmartCraft.status = string.format("Crafting %s x%s…", dispName, formatExact(craftQty))
+    logConsole(string.format("[SmartCraft] Placing order: %s x%s", dispName, formatExact(craftQty)), "info")
+
+    local ok, msg = Blender.placeOrder(targetItem, craftQty)
+    if ok then
+        SmartCraft.failStreak = 0
+        SmartCraft.status = string.format("Queued %s x%s ✓", dispName, formatExact(craftQty))
+        logConsole(string.format("[SmartCraft] Queued %s x%s in Blender", dispName, formatExact(craftQty)), "good")
+    else
+        SmartCraft.failStreak = SmartCraft.failStreak + 1
+        SmartCraft.status = "Failed: " .. tostring(msg)
+        logConsole("[SmartCraft] Order failed: " .. tostring(msg), "error")
+        if SmartCraft.failStreak >= 3 then
+            SmartCraft.pauseUntil = now + 20
+            SmartCraft.failStreak = 0
+        end
+    end
+end
+
+--=====================================================================
+-- 10. AUTO BUY LOOPS
+--=====================================================================
+local RJAuto = {lastAttemptAt=0, lastSeenCount=0, failStreak=0, pauseUntil=0}
+function RJAuto.tick()
+    local now = os.clock(); if now < RJAuto.pauseUntil then return end
+    if RJAuto.lastAttemptAt > 0 then
+        if State.pending["Royal Jelly"] then return end
+        local nc = Inventory.get("RoyalJelly") or 0
+        if nc > RJAuto.lastSeenCount then RJAuto.failStreak = 0; RJAuto.lastAttemptAt = 0
+        else
+            RJAuto.failStreak = RJAuto.failStreak + 1; RJAuto.lastAttemptAt = 0
+            if RJAuto.failStreak >= 2 then
+                RJAuto.pauseUntil = now + 30; RJAuto.failStreak = 0
+                setStatus("RJ auto-buy paused: not confirming.", "error"); return
+            end
+        end
+    end
+    local maxMissing, anyOn = 0, false
+    for _, gear in ipairs(GEARS) do
+        if State.autoBuyRJ[gear.id] and not Ownership.owns(gear) then
+            anyOn = true; local m = AutoBuy.computeRJForGear(gear)
+            if m > maxMissing then maxMissing = m end
+        end
+    end
+    if not anyOn or maxMissing <= 0 then return end
+    local cur = Inventory.get("RoyalJelly") or 0
+    local chunk = math.min(maxMissing, CONFIG.MAX_AMOUNT)
+    RJAuto.lastSeenCount = cur; RJAuto.lastAttemptAt = now
+    local ok, msg = Network.purchase("Royal Jelly", "RoyalJelly", chunk)
+    if ok then setStatus(string.format("RJ auto-buy: requesting %d", chunk), "info")
+    else
+        RJAuto.lastAttemptAt = 0; RJAuto.failStreak = RJAuto.failStreak + 1
+        if RJAuto.failStreak >= 3 then RJAuto.pauseUntil = now + 30; RJAuto.failStreak = 0 end
+        if msg and not msg:find("cooldown") and not msg:find("pending") then
+            setStatus("RJ auto-buy failed: "..tostring(msg), "error")
+        end
+    end
+end
+
+local DiamondAuto = {lastAttemptAt=0,lastSeenCount=0,lastSeenTickets=0,failStreak=0,pauseUntil=0}
+function DiamondAuto.tick()
+    if not State.autoBuyDiamondEgg then return end
+    local now = os.clock(); if now < DiamondAuto.pauseUntil then return end
+    if DiamondAuto.lastAttemptAt > 0 then
+        if State.pending["Diamond Egg"] then return end
+        local nc = Inventory.get("Diamond") or 0; local nt = Inventory.get("Ticket") or 0
+        DiamondAuto.lastAttemptAt = 0
+        if nc > DiamondAuto.lastSeenCount then DiamondAuto.failStreak = 0
+        elseif nt < DiamondAuto.lastSeenTickets then
+            DiamondAuto.pauseUntil = now + 60
+            setStatus("Diamond auto-buy paused: tickets spent, no egg.", "error"); return
+        else
+            DiamondAuto.failStreak = DiamondAuto.failStreak + 1
+            if DiamondAuto.failStreak >= 2 then
+                DiamondAuto.pauseUntil = now + 30; DiamondAuto.failStreak = 0
+                setStatus("Diamond auto-buy paused: not confirming.", "error"); return
+            end
+        end
+    end
+    local missing = AutoBuy.computeDiamondEggMissing(); if missing <= 0 then return end
+    local tickets = Inventory.get("Ticket") or 0
+    if tickets < CONFIG.DIAMOND_EGG_TICKET_COST then
+        setStatus(string.format("Diamond auto-buy: need %d tickets, have %d", CONFIG.DIAMOND_EGG_TICKET_COST, tickets), "warn"); return
+    end
+    DiamondAuto.lastSeenCount = Inventory.get("Diamond") or 0
+    DiamondAuto.lastSeenTickets = tickets; DiamondAuto.lastAttemptAt = now
+    local ok, msg = Network.purchase("Diamond Egg", "Diamond", 1)
+    if ok then setStatus("Diamond auto-buy: requesting 1", "info")
+    else
+        DiamondAuto.lastAttemptAt = 0; DiamondAuto.failStreak = DiamondAuto.failStreak + 1
+        if DiamondAuto.failStreak >= 3 then DiamondAuto.pauseUntil = now + 30; DiamondAuto.failStreak = 0 end
+        if msg and not msg:find("cooldown") and not msg:find("pending") then
+            setStatus("Diamond auto-buy failed: "..tostring(msg), "error")
+        end
+    end
+end
+
+local function getMagicBeanTicketCost()
+    if EggTypes and type(EggTypes.Get) == "function" then
+        local ok, def = pcall(function() return EggTypes.Get("MagicBean") end)
+        if ok and type(def) == "table" and type(def.TicketCost) == "number" then return def.TicketCost end
+    end
+    return 20
+end
+local MagicBeanAuto = {lastAttemptAt=0,lastSeenBeanCount=0,lastSeenTicketCount=0,failStreak=0,pauseUntil=0,VERIFY_DELAY=2}
+function MagicBeanAuto.tick()
+    local stats = Cache and Cache:Get(); if not stats then return end
+    local now = os.clock(); if now < MagicBeanAuto.pauseUntil then return end
+    if State.pending["Magic Bean"] then return end
+    if MagicBeanAuto.lastAttemptAt > 0 then
+        if now - MagicBeanAuto.lastAttemptAt < MagicBeanAuto.VERIFY_DELAY then return end
+        local nb = Inventory.get("MagicBean") or 0; local nt = Inventory.get("Ticket") or 0
+        MagicBeanAuto.lastAttemptAt = 0
+        if nb > MagicBeanAuto.lastSeenBeanCount then MagicBeanAuto.failStreak = 0
+        elseif nt < MagicBeanAuto.lastSeenTicketCount then
+            MagicBeanAuto.pauseUntil = now + 60
+            setStatus("Magic Bean auto-buy paused: tickets spent, no bean.", "error"); return
+        else
+            MagicBeanAuto.failStreak = MagicBeanAuto.failStreak + 1
+            if MagicBeanAuto.failStreak >= 2 then
+                MagicBeanAuto.pauseUntil = now + 30; MagicBeanAuto.failStreak = 0
+                setStatus("Magic Bean auto-buy paused: not confirming.", "error"); return
+            end
+        end
+    end
+    local needed = AutoBuy.computeMagicBeansToPurchase(); if needed <= 0 then return end
+    if (Inventory.get("Ticket") or 0) < getMagicBeanTicketCost() then return end
+    MagicBeanAuto.lastSeenBeanCount = Inventory.get("MagicBean") or 0
+    MagicBeanAuto.lastSeenTicketCount = Inventory.get("Ticket") or 0
+    MagicBeanAuto.lastAttemptAt = now
+    local ok, msg = Network.purchase("Magic Bean", "MagicBean", 1)
+    if ok then setStatus(string.format("Magic Bean auto-buy: 1 of %d needed", needed), "info")
+    else
+        MagicBeanAuto.lastAttemptAt = 0; MagicBeanAuto.failStreak = MagicBeanAuto.failStreak + 1
+        if MagicBeanAuto.failStreak >= 3 then MagicBeanAuto.pauseUntil = now + 30; MagicBeanAuto.failStreak = 0 end
+        if msg and not msg:find("cooldown") and not msg:find("pending") then
+            setStatus("Magic Bean auto-buy failed: "..tostring(msg), "error")
+        end
+    end
+end
+
+--=====================================================================
+-- 11. NECTAR CONDENSER
+--=====================================================================
+local Condenser = {lastFireAt=-math.huge,pendingUntil=0,lastFireNectar=0,lastFireVials=0,
+    COOLDOWN=8,VERIFY_WINDOW=6,MIN_NECTAR_SECS=43200,MAX_VIALS=10}
+local function getComfortingNectarRemainingSeconds()
+    if BuffTile and type(BuffTile.GetBuffTile) == "function" then
+        local ok, tile = pcall(function() return BuffTile.GetBuffTile("Comforting Nectar") end)
+        if ok and type(tile) == "table" then
+            local s, d = tile.TimerStart, tile.TimerDur
+            if type(s) == "number" and type(d) == "number" then
+                return math.max(0, s + d - ((OsTime and OsTime()) or os.time()))
+            end
+        end
+    end
+    if not Cache or not StatModifiers then return nil end
+    local stats = Cache:Get(); if not stats then return nil end
+    local ok, mods = pcall(function() return StatModifiers.GetModsBySource(stats, "Comforting Nectar") end)
+    if not ok or type(mods) ~= "table" or #mods == 0 then return nil end
+    local osNow = (OsTime and OsTime()) or os.time(); local best = 0
+    for _, m in ipairs(mods) do
+        if type(m) == "table" and type(m.Dur) == "number" and type(m.Start) == "number" then
+            local r = m.Dur - (osNow - m.Start); if r > best then best = r end
+        end
+    end
+    return best
+end
+local function fireCondenser()
+    local e = ReplicatedStorage:FindFirstChild("Events"); if not e then return false, "Events folder missing" end
+    local r = e:FindFirstChild("NectarCondenser"); if not r then return false, "NectarCondenser remote missing" end
+    if r:IsA("RemoteFunction") then
+        local ok, err = pcall(function() r:InvokeServer("Comforting") end)
+        if not ok then return false, tostring(err) end; return true, "invoked"
+    else
+        local ok, err = pcall(function() r:FireServer("Comforting") end)
+        if not ok then return false, tostring(err) end; return true, "fired"
+    end
+end
+local function tryAutoCondenser()
+    if not State.autoBuyRJ.DiamondMask then return end
+    if not Cache or not StatModifiers then return end
+    local t = os.clock()
+    if Condenser.pendingUntil > 0 then
+        if t < Condenser.pendingUntil then return end
+        local nv = Inventory.get("ComfortingVial") or 0; local nn = getComfortingNectarRemainingSeconds() or 0
+        local gained = nv - Condenser.lastFireVials; local spent = Condenser.lastFireNectar - nn
+        if gained >= 1 then setStatus(string.format("Condenser: +%d vial", gained), "good")
+        elseif spent >= Condenser.MIN_NECTAR_SECS - 60 then setStatus("Condenser consumed 12h nectar", "good")
+        else setStatus("Condenser fired, no change seen", "warn") end
+        Condenser.pendingUntil = 0
+    end
+    local dm = findGear("DiamondMask"); if not dm or Ownership.owns(dm) then return end
+    local vials = Inventory.get("ComfortingVial") or 0
+    if vials >= 1 or vials >= Condenser.MAX_VIALS then return end
+    local nectar = getComfortingNectarRemainingSeconds()
+    if not nectar or nectar < Condenser.MIN_NECTAR_SECS then return end
+    if t - Condenser.lastFireAt < Condenser.COOLDOWN then return end
+    Condenser.lastFireAt = t; Condenser.lastFireNectar = nectar
+    Condenser.lastFireVials = vials; Condenser.pendingUntil = t + Condenser.VERIFY_WINDOW
+    local ok, msg = fireCondenser()
+    if not ok then Condenser.pendingUntil = 0; setStatus("Condenser fire error: "..tostring(msg), "error"); return end
+    setStatus(string.format("Condenser fired (%.1fh nectar)", nectar/3600), "info")
+end
+
+--=====================================================================
+-- 11.5 QUEST AUTOMATION
+--=====================================================================
+local QuestAuto = {lastBeanAt=0,beanPending=nil,beanFailStreak=0,beanPauseUntil=0,
+    lastDiceAt=0,dicePending=nil,diceFailStreak=0,dicePauseUntil=0,
+    COOLDOWN=1,VERIFY_WINDOW=3,PAUSE_AFTER_FAIL=30}
+local questStatusLabel = nil
+local function setQuestStatus(text, kind)
+    setStatus(text, kind)
+    if questStatusLabel then
+        local map = {info=C.muted,good=C.green,warn=C.gold,error=C.red,muted=C.muted}
+        questStatusLabel.Text = text; questStatusLabel.TextColor3 = map[kind or "info"] or C.muted
+    end
+end
+local function getSpiritBearQuestData()
+    if not Quests or not Cache then return nil end
+    local stats = Cache:Get(); if not stats or not stats.Quests then return nil end
+    for _, a in ipairs(stats.Quests.Active or {}) do
+        if type(a.Name) ~= "string" then continue end
+        local qNum = SPIRIT_BEAR_QUEST_NORMALIZED[normalizeQuestName(a.Name)]
+        if qNum then
+            local canonical = SPIRIT_BEAR_QUEST_BY_INDEX[qNum]; local qDef = nil
+            local okN, defN = pcall(function() return Quests:Get(a.Name) end)
+            if okN and defN then qDef = defN end
+            if not qDef then
+                local okC, defC = pcall(function() return Quests:Get(canonical) end)
+                if okC and defC then qDef = defC end
+            end
+            if qDef and type(qDef.NPC) == "string" and qDef.NPC:lower():find("spirit",1,true) then
+                local okT, tasks = pcall(function() return Quests.ResolveTasks(qDef, stats) end)
+                if okT and type(tasks) == "table" then
+                    local okP, progress = pcall(function() return Quests:GetProgression(tasks, stats, a.StartValues, a.Name) end)
+                    if okP and type(progress) == "table" then return canonical, qNum, tasks, progress end
+                end
+            end
+        end
+    end
+    return nil
+end
+local function findTaskByKeyword(tasks, stats, kw)
+    for i, task in ipairs(tasks) do
+        local ok, desc = pcall(function() return Quests.GetTaskDescription(stats, task) end)
+        if ok and type(desc) == "string" and desc:lower():find(kw:lower(),1,true) then return i end
+    end
+    return nil
+end
+local function tryQuestAuto()
+    local t = os.clock()
+    if not State.autoMagicBean and not State.autoFieldDice then
+        QuestAuto.beanPending = nil; QuestAuto.dicePending = nil; return
+    end
+    if not Quests or not Events or not Cache then return end
+    local questName, qNum, tasks, progress = getSpiritBearQuestData(); local stats = Cache:Get()
+    if State.autoMagicBean then
+        if qNum ~= 6 or not questName then
+            QuestAuto.beanPending = nil; QuestAuto.beanFailStreak = 0
+            if qNum and State.autoMagicBean then
+                setQuestStatus(string.format("Bean: waiting for Quest 6 (currently %d)", qNum), "muted")
+            end
+        else
+            local idx = findTaskByKeyword(tasks, stats, "Magic Bean")
+            if idx and progress[idx] then
+                local p = progress[idx]
+                if p[1] >= 1 then
+                    QuestAuto.beanPending = nil; QuestAuto.beanFailStreak = 0
+                    setQuestStatus("Quest 6: Magic Bean COMPLETE ✓", "good")
+                elseif t >= QuestAuto.beanPauseUntil then
+                    if QuestAuto.beanPending then
+                        if t - QuestAuto.beanPending.startedAt >= QuestAuto.VERIFY_WINDOW then
+                            local cur = Inventory.get("MagicBean") or 0
+                            if p[1] > (QuestAuto.beanPending.preProgress or 0) or cur < (QuestAuto.beanPending.preCount or 0) then
+                                QuestAuto.beanPending = nil; QuestAuto.beanFailStreak = 0
+                                setQuestStatus("Quest 6: Magic Bean consumed ✓", "good")
+                            else
+                                QuestAuto.beanPending = nil; QuestAuto.beanFailStreak = QuestAuto.beanFailStreak + 1
+                                if QuestAuto.beanFailStreak >= 2 then
+                                    QuestAuto.beanPauseUntil = t + QuestAuto.PAUSE_AFTER_FAIL
+                                    QuestAuto.beanFailStreak = 0
+                                    setQuestStatus("Quest 6: Magic Bean not consumed — paused 30s.", "error")
+                                else setQuestStatus("Quest 6: unconfirmed — will retry.", "warn") end
+                            end
+                        end
+                    else
+                        local has = Inventory.get("MagicBean") or 0
+                        if has <= 0 then setQuestStatus("Quest 6: No Magic Bean.", "warn")
+                        elseif t - QuestAuto.lastBeanAt >= QuestAuto.COOLDOWN then
+                            QuestAuto.lastBeanAt = t
+                            QuestAuto.beanPending = {startedAt=t, preCount=has, preProgress=p[1]}
+                            local ok, err = pcall(function()
+                                Events.ClientCall("PlayerActivesCommand", {Name="Magic Bean"}) end)
+                            if ok then setQuestStatus("Quest 6: Using Magic Bean…", "info")
+                            else
+                                QuestAuto.beanPending = nil
+                                QuestAuto.beanFailStreak = QuestAuto.beanFailStreak + 1
+                                setQuestStatus("Quest 6: FireServer failed: "..tostring(err), "error")
+                            end
+                        else setQuestStatus("Quest 6: cooldown…", "info") end
+                    end
+                end
+            else setQuestStatus("Quest 6: requirement not found.", "warn") end
+        end
+    end
+    if State.autoFieldDice then
+        if qNum ~= 9 or not questName then
+            QuestAuto.dicePending = nil; QuestAuto.diceFailStreak = 0
+            if qNum and State.autoFieldDice then
+                setQuestStatus(string.format("Dice: waiting for Quest 9 (currently %d)", qNum), "muted")
+            end
+        else
+            local idx = findTaskByKeyword(tasks, stats, "Field Dice")
+            if idx and progress[idx] then
+                local p = progress[idx]
+                if p[1] >= 1 then
+                    QuestAuto.dicePending = nil; QuestAuto.diceFailStreak = 0
+                    setQuestStatus(string.format("Quest 9: Field Dice COMPLETE ✓ (%d/%d)", math.floor(p[2]), math.floor(p[3])), "good")
+                elseif t >= QuestAuto.dicePauseUntil then
+                    if QuestAuto.dicePending then
+                        if t - QuestAuto.dicePending.startedAt >= QuestAuto.VERIFY_WINDOW then
+                            local cur = Inventory.get("FieldDice") or 0
+                            if p[1] > (QuestAuto.dicePending.preProgress or 0) or cur < (QuestAuto.dicePending.preCount or 0) then
+                                QuestAuto.dicePending = nil; QuestAuto.diceFailStreak = 0
+                                setQuestStatus(string.format("Quest 9: Field Dice %d/%d used ✓", math.floor(p[2]), math.floor(p[3])), "info")
+                            else
+                                QuestAuto.dicePending = nil; QuestAuto.diceFailStreak = QuestAuto.diceFailStreak + 1
+                                if QuestAuto.diceFailStreak >= 2 then
+                                    QuestAuto.dicePauseUntil = t + QuestAuto.PAUSE_AFTER_FAIL
+                                    QuestAuto.diceFailStreak = 0
+                                    setQuestStatus("Quest 9: Field Dice not consumed — paused 30s.", "error")
+                                else setQuestStatus("Quest 9: unconfirmed — will retry.", "warn") end
+                            end
+                        end
+                    else
+                        local has = Inventory.get("FieldDice") or 0
+                        if has <= 0 then setQuestStatus("Quest 9: No Field Dice.", "warn")
+                        elseif t - QuestAuto.lastDiceAt >= QuestAuto.COOLDOWN then
+                            QuestAuto.lastDiceAt = t
+                            QuestAuto.dicePending = {startedAt=t, preCount=has, preProgress=p[1]}
+                            local ok, err = pcall(function()
+                                Events.ClientCall("PlayerActivesCommand", {Name="Field Dice"}) end)
+                            if ok then setQuestStatus(string.format("Quest 9: Using Field Dice (%d/%d)…",
+                                math.floor(p[2]), math.floor(p[3])), "info")
+                            else
+                                QuestAuto.dicePending = nil; QuestAuto.diceFailStreak = QuestAuto.diceFailStreak + 1
+                                setQuestStatus("Quest 9: FireServer failed: "..tostring(err), "error")
+                            end
+                        else setQuestStatus("Quest 9: cooldown…", "info") end
+                    end
+                end
+            else setQuestStatus("Quest 9: requirement not found.", "warn") end
+        end
+    end
+end
+
+local BlenderAuto = {lastAttemptAt=0, COOLDOWN=2, failStreak=0, pauseUntil=0}
+function BlenderAuto.tick()
+    if not State.autoSpeedUp then return end
+    if _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    local t = os.clock(); if t < BlenderAuto.pauseUntil then return end
+    if t - BlenderAuto.lastAttemptAt < BlenderAuto.COOLDOWN then return end
+    local p = Blender.progress(); if not p or p.tickets <= 0 then return end
+    if (Inventory.get("Ticket") or 0) < p.tickets then return end
+    if not State.autoSpeedUp then return end
+    if _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    BlenderAuto.lastAttemptAt = t
+    local ok = Blender.speedUp()
+    if not ok then
+        BlenderAuto.failStreak = BlenderAuto.failStreak + 1
+        if BlenderAuto.failStreak >= 3 then
+            BlenderAuto.pauseUntil = t + 30; BlenderAuto.failStreak = 0
+            setStatus("Auto Speed Up failed: paused", "error")
+        end
+    end
+end
+
+--=====================================================================
+-- 11.65 BUILD HIVE & SHARED HIVE HELPERS
+--=====================================================================
+local BuildHive = {
+    running = false, status = "Idle",
+    targets = {Music=4, Carpenter=7, Baby=5, Diamond=6, Shy=3, Ninja=5},
+    targetOrder = {"Music","Carpenter","Baby","Diamond","Shy","Ninja"},
+    priority = {Stubborn=1, Bubble=1, Bucko=1, Frosty=1, Bomber=1, Bumble=1},
+    priorityOrder = {"Stubborn","Bubble","Bucko","Frosty","Bomber","Bumble"},
+    lastAttemptAt=0, lastConfirmedAt=0, lastFireAt=0,
+    pendingSlot=nil, pendingStartedAt=0, pendingTargetBee=nil,
+    failStreak=0, pauseUntil=0, slotCooldowns={},
+    SCAN_INTERVAL=0.28, PENDING_INITIAL_WAIT=0.5, PENDING_MAX_WAIT=3.0,
+    FAIL_THRESHOLD=3, FAIL_PAUSE=30, SLOT_COOLDOWN=60,
+}
+
+local StageControl = {
+    currentStage = nil,
+    stageEnteredAt = 0,
+    lastRetryAt = 0,
+    RETRY_INTERVAL = 2,
+    MAX_WAIT = 5,
+}
+
+local function alignSettingForStage(stage)
+    local desired = (stage == "building")
+    local key = "RollToLegendary"
+    local now = os.clock()
+
+    if StageControl.currentStage ~= stage then
+        StageControl.currentStage = stage
+        StageControl.stageEnteredAt = now
+        StageControl.lastRetryAt = 0
+    end
+
+    local pv = JellySettings.pendingVerify[key]
+    if pv and (now - pv.startedAt) >= JellySettings.VERIFY_TIMEOUT + 1 then
+        JellySettings.pendingVerify[key] = nil
+        pv = nil
+    end
+    local confirmed = JellySettings.states[key]
+
+    if confirmed == desired and not pv then return true, "aligned" end
+
+    local waited = now - StageControl.stageEnteredAt
+    if waited > StageControl.MAX_WAIT then
+        return true, "giving up"
+    end
+
+    if pv then return false, "verifying" end
+    if StageControl.lastRetryAt > 0 and (now - StageControl.lastRetryAt) < StageControl.RETRY_INTERVAL then
+        return false, "retry cooldown"
+    end
+
+    local ok, msg = JellySettings.setValue(key, desired)
+    if ok then
+        StageControl.lastRetryAt = now
+        return false, "sent"
+    end
+    if msg == "cooldown" then return false, "send cooldown" end
+    StageControl.lastRetryAt = now
+    return false, "error"
+end
+
+local function getBeeRarity(beeName)
+    if not BeeTypes or not beeName then return nil end
+    local ok, def = pcall(function() return BeeTypes:Get(beeName) end)
+    if ok and type(def) == "table" then return def.Rarity end
+    return nil
+end
+
+local function getUnlockedHiveSlots()
+    local stats = Cache and Cache:Get()
+    if stats and type(stats.UnlockedCells) == "number" then
+        return stats.UnlockedCells
+    end
+    if HoneycombTools and type(HoneycombTools.GetUnlockedCellCount) == "function" then
+        local ok, cnt = pcall(HoneycombTools.GetUnlockedCellCount)
+        if ok and type(cnt) == "number" and cnt > 0 then return cnt end
+    end
+    return 25
+end
+
+local function scanHive()
+    local stats = Cache and Cache:Get(); if not stats or not stats.Honeycomb then return nil end
+    local cells = {}
+    local maxUnlocked = getUnlockedHiveSlots()
+    local hiveModel = HoneycombTools and type(HoneycombTools.GetLocalPlayerHoneycomb) == "function" and HoneycombTools.GetLocalPlayerHoneycomb() or nil
+    local cellsFolder = hiveModel and hiveModel:FindFirstChild("Cells")
+
+    for x = 1, 5 do
+        local col = stats.Honeycomb["x"..x]
+        for y = 1, 10 do
+            local cell = col and col["y"..y]
+            local slotIndex = (y - 1) * 5 + x
+            local isUnlocked = (cell ~= nil) or (slotIndex <= maxUnlocked)
+
+            if cellsFolder then
+                local cellPart = cellsFolder:FindFirstChild("C"..x..","..y)
+                local cellLocked = cellPart and cellPart:FindFirstChild("CellLocked")
+                if cellLocked and cellLocked:IsA("BoolValue") then
+                    isUnlocked = not cellLocked.Value
+                end
+            end
+
+            local bType = (type(cell) == "table" and cell.Type and cell.Type ~= "" and cell.Type ~= "Empty") and cell.Type or nil
+            local lvl = (type(cell) == "table" and (tonumber(cell.Lvl) or tonumber(cell.Level))) or 1
+            local bond = (type(cell) == "table" and tonumber(cell.Bond)) or 0
+            cells[x..","..y] = {x=x, y=y, beeType=bType, level=lvl, bond=bond, file=cell, unlocked=isUnlocked}
+        end
+    end
+    return cells
+end
+
+local function isGiftedCell(cell)
+    local f = cell and cell.file
+    if type(f) ~= "table" then return false end
+    local traits = f.Traits
+    if type(traits) ~= "table" then return false end
+    for _, t in ipairs(traits) do
+        if t == "Gifted" then return true end
+    end
+    return false
+end
+
+local function invokeConstructHiveCell(x, y, itemType, amount)
+    local qty = math.max(1, math.floor(tonumber(amount) or 1))
+    local evFolder = ReplicatedStorage:FindFirstChild("Events")
+    local remote = evFolder and evFolder:FindFirstChild("ConstructHiveCellFromEgg")
+    if remote and remote:IsA("RemoteFunction") then
+        local pcall_ok, amountLeft, success, newHoneycomb, discoveredBees, eggUses = pcall(function()
+            return remote:InvokeServer(x, y, itemType, qty, false)
+        end)
+        if not pcall_ok then return false, "remote error: "..tostring(amountLeft), false, nil end
+        if success == false then return false, "remote rejected", false, amountLeft end
+        local dataComplete = true
+        pcall(function()
+            if type(amountLeft) == "number" then Cache:Set({"Eggs", itemType}, amountLeft) else dataComplete = false end
+            if newHoneycomb then Cache:Set("Honeycomb", newHoneycomb) else dataComplete = false end
+            if discoveredBees then Cache:Set("DiscoveredBees", discoveredBees) end
+            if eggUses then Cache:Set({"Totals", "EggUses"}, eggUses) end
+        end)
+        return true, itemType, dataComplete, amountLeft
+    elseif Events then
+        local pcall_ok, amountLeft, success, newHoneycomb, discoveredBees, eggUses = pcall(function()
+            return Events.ClientCall("ConstructHiveCellFromEgg", x, y, itemType, qty, false)
+        end)
+        if not pcall_ok then return false, "remote error: "..tostring(amountLeft), false, nil end
+        if success == false then return false, "remote rejected", false, amountLeft end
+        local dataComplete = true
+        pcall(function()
+            if type(amountLeft) == "number" then Cache:Set({"Eggs", itemType}, amountLeft) else dataComplete = false end
+            if newHoneycomb then Cache:Set("Honeycomb", newHoneycomb) else dataComplete = false end
+            if discoveredBees then Cache:Set("DiscoveredBees", discoveredBees) end
+            if eggUses then Cache:Set({"Totals", "EggUses"}, eggUses) end
+        end)
+        return true, itemType, dataComplete, amountLeft
+    end
+    return false, "ConstructHiveCellFromEgg not found", false, nil
+end
+
+local function computeCountsSplit(cells)
+    local ungifted, gifted = {}, {}
+    for _, name in ipairs(BuildHive.targetOrder) do ungifted[name]=0; gifted[name]=0 end
+    for _, name in ipairs(BuildHive.priorityOrder) do ungifted[name]=0; gifted[name]=0 end
+    for _, cell in pairs(cells) do
+        local bt = cell.beeType
+        if bt and ungifted[bt] ~= nil then
+            if isGiftedCell(cell) then gifted[bt] = gifted[bt] + 1
+            else ungifted[bt] = ungifted[bt] + 1 end
+        end
+    end
+    return ungifted, gifted
+end
+
+local function computeTargetState(cells, ungifted, gifted)
+    local counts = {}
+    for _, name in ipairs(BuildHive.targetOrder) do counts[name] = 0 end
+    for _, cell in pairs(cells) do
+        if cell.beeType and counts[cell.beeType] ~= nil then
+            counts[cell.beeType] = counts[cell.beeType] + 1
+        end
+    end
+    local state = {}
+    for _, name in ipairs(BuildHive.targetOrder) do
+        local ug = (ungifted and ungifted[name]) or 0
+        local g = (gifted and gifted[name]) or 0
+        local cur, target = counts[name] or 0, BuildHive.targets[name]
+        local category, delta
+        if cur == target then category, delta = "complete", 0
+        elseif cur < target then category, delta = "missing", target - cur
+        else category, delta = "excess", cur - target end
+        local requiredUngifted = math.max(0, target - g)
+        local giftedUpgradeExcess = math.max(0, ug - requiredUngifted)
+        state[name] = {current=cur, target=target, category=category, delta=delta,
+            ungifted=ug, gifted=g, requiredUngifted=requiredUngifted,
+            giftedUpgradeExcess=giftedUpgradeExcess}
+    end
+    return state
+end
+
+local function computePriorityCounts(cells, ungifted, gifted)
+    local counts = {}
+    for _, name in ipairs(BuildHive.priorityOrder) do counts[name] = 0 end
+    for _, cell in pairs(cells) do
+        if cell.beeType and counts[cell.beeType] ~= nil then
+            counts[cell.beeType] = counts[cell.beeType] + 1
+        end
+    end
+    local giftSplit = {}
+    for _, name in ipairs(BuildHive.priorityOrder) do
+        giftSplit[name] = {
+            ungifted = (ungifted and ungifted[name]) or 0,
+            gifted = (gifted and gifted[name]) or 0,
+        }
+    end
+    return counts, giftSplit
+end
+
+local function computeAll(cells)
+    local ungifted, gifted = computeCountsSplit(cells)
+    local priorityCounts, priorityGiftSplit = computePriorityCounts(cells, ungifted, gifted)
+    local state = computeTargetState(cells, ungifted, gifted)
+    local prioritiesMet = true
+    for _, name in ipairs(BuildHive.priorityOrder) do
+        if (priorityCounts[name] or 0) < BuildHive.priority[name] then
+            prioritiesMet = false; break
+        end
+    end
+    local stage
+    if not prioritiesMet then stage = "priority"
+    else
+        local anyMissing, anyExcess = false, false
+        for _, name in ipairs(BuildHive.targetOrder) do
+            if state[name].category == "missing" then anyMissing = true end
+            if state[name].category == "excess" then anyExcess = true end
+            if (state[name].giftedUpgradeExcess or 0) > 0 then anyExcess = true end
+        end
+        if anyMissing then stage = "building"
+        elseif anyExcess then stage = "cleanup"
+        else stage = "complete" end
+    end
+    return state, priorityCounts, stage, ungifted, gifted, priorityGiftSplit
+end
+
+local function countEmpty(cells)
+    local n = 0
+    for _, cell in pairs(cells) do if cell.unlocked and not cell.beeType then n = n + 1 end end
+    return n
+end
+
+local function classifyBee(beeName, state, priorityCounts)
+    if not beeName then return "empty" end
+    local rarity = getBeeRarity(beeName)
+    if rarity == "Event" then return "event_protected" end
+    if rarity == "Mythic" then return "mythic_protected" end
+    if BuildHive.priority[beeName] then
+        local have = (priorityCounts and priorityCounts[beeName]) or 0
+        local need = BuildHive.priority[beeName]
+        if have <= need then return "priority_protected" end
+        return "priority_excess"
+    end
+    if state and state[beeName] then
+        local s = state[beeName]
+        if s.category == "excess" then return "target_excess" end
+        return "target_at_or_below"
+    end
+    if rarity == "Legendary" then return "other_legendary" end
+    if rarity == "Common" or rarity == "Rare" or rarity == "Epic" then return "base" end
+    return "unknown"
+end
+
+local function sortByXY(a, b)
+    if a.cell.y ~= b.cell.y then return a.cell.y < b.cell.y end
+    return a.cell.x < b.cell.x
+end
+
+local function isEligibleKind(kind)
+    return kind == "target_excess" or kind == "other_legendary" or kind == "base" or kind == "priority_excess"
+end
+
+local function planGiftedUpgrade(cells, state, readyFn)
+    for _, name in ipairs(BuildHive.targetOrder) do
+        local s = state[name]
+        if s and (s.giftedUpgradeExcess or 0) > 0 then
+            local slots = {}
+            for key, cell in pairs(cells) do
+                if cell.beeType == name and not isGiftedCell(cell) then
+                    slots[#slots+1] = {key=key, cell=cell}
+                end
+            end
+            table.sort(slots, sortByXY)
+            for i = 1, #slots do
+                if i > s.giftedUpgradeExcess then break end
+                if readyFn(slots[i].key) then
+                    local targetBee = nil
+                    for _, n in ipairs(BuildHive.targetOrder) do
+                        if state[n].category == "missing" then targetBee = n; break end
+                    end
+                    return {action="reroll_gifted_excess", slot=slots[i].cell,
+                        slotKey=slots[i].key, sourceBee=name, targetBee=targetBee}
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function planNextAction(cells)
+    local state, priorityCounts, stage = computeAll(cells)
+    if stage == "complete" then
+        return {action="done", stage=stage, state=state, priorityCounts=priorityCounts}
+    end
+    local now = os.clock()
+    local function ready(key)
+        local cd = BuildHive.slotCooldowns[key]; return not cd or now >= cd
+    end
+
+    for _, name in ipairs(BuildHive.priorityOrder) do
+        local have = priorityCounts[name] or 0
+        local need = BuildHive.priority[name]
+        if have > need then
+            local slots = {}
+            for key, cell in pairs(cells) do
+                if cell.beeType == name then slots[#slots+1] = {key=key, cell=cell} end
+            end
+            table.sort(slots, sortByXY)
+            for i = need + 1, #slots do
+                if ready(slots[i].key) then
+                    return {action="reroll_priority_excess", slot=slots[i].cell,
+                        slotKey=slots[i].key, sourceBee=name, stage=stage,
+                        state=state, priorityCounts=priorityCounts}
+                end
+            end
+        end
+    end
+
+    local giftedPlan = planGiftedUpgrade(cells, state, ready)
+    if giftedPlan then
+        giftedPlan.stage = stage
+        giftedPlan.state = state
+        giftedPlan.priorityCounts = priorityCounts
+        return giftedPlan
+    end
+
+    for _, name in ipairs(BuildHive.targetOrder) do
+        if state[name].category == "excess" then
+            local slots = {}
+            for key, cell in pairs(cells) do
+                if cell.beeType == name then slots[#slots+1] = {key=key, cell=cell} end
+            end
+            table.sort(slots, sortByXY)
+            for i = BuildHive.targets[name] + 1, #slots do
+                if ready(slots[i].key) then
+                    local underTarget = nil
+                    for _, n in ipairs(BuildHive.targetOrder) do
+                        if state[n].category == "missing" then underTarget = n; break end
+                    end
+                    return {action="reroll_excess", slot=slots[i].cell, slotKey=slots[i].key,
+                        sourceBee=name, targetBee=underTarget, stage=stage,
+                        state=state, priorityCounts=priorityCounts}
+                end
+            end
+        end
+    end
+
+    if stage == "cleanup" then
+        local anyExcessOnCooldown = false
+        for _, name in ipairs(BuildHive.targetOrder) do
+            if state[name].category == "excess" or (state[name].giftedUpgradeExcess or 0) > 0 then
+                for key, cell in pairs(cells) do
+                    if cell.beeType == name then
+                        local consider = (state[name].category == "excess")
+                            or (not isGiftedCell(cell))
+                        if consider and not ready(key) then anyExcessOnCooldown = true; break end
+                    end
+                end
+                if anyExcessOnCooldown then break end
+            end
+        end
+        if anyExcessOnCooldown then
+            return {action="wait", stage=stage, state=state, priorityCounts=priorityCounts,
+                reason="Waiting for excess slot cooldowns"}
+        end
+        return {action="no_eligible", stage=stage, state=state, priorityCounts=priorityCounts,
+            reason="Cleanup: no ready excess slots"}
+    end
+
+    local otherLegendary = {}
+    for key, cell in pairs(cells) do
+        if cell.beeType and ready(key) then
+            if classifyBee(cell.beeType, state, priorityCounts) == "other_legendary" then
+                otherLegendary[#otherLegendary+1] = {key=key, cell=cell}
+            end
+        end
+    end
+    table.sort(otherLegendary, sortByXY)
+    if #otherLegendary > 0 then
+        local targetBee = nil
+        for _, n in ipairs(BuildHive.targetOrder) do
+            if state[n].category == "missing" then targetBee = n; break end
+        end
+        local s = otherLegendary[1]
+        return {action="reroll_legendary", slot=s.cell, slotKey=s.key,
+            sourceBee=s.cell.beeType, targetBee=targetBee, stage=stage,
+            state=state, priorityCounts=priorityCounts}
+    end
+
+    local baseSlots = {}
+    for key, cell in pairs(cells) do
+        if cell.beeType and ready(key) then
+            if classifyBee(cell.beeType, state, priorityCounts) == "base" then
+                baseSlots[#baseSlots+1] = {key=key, cell=cell}
+            end
+        end
+    end
+    table.sort(baseSlots, sortByXY)
+    if #baseSlots > 0 then
+        local targetBee = nil
+        for _, n in ipairs(BuildHive.targetOrder) do
+            if state[n].category == "missing" then targetBee = n; break end
+        end
+        local s = baseSlots[1]
+        return {action="reroll_base", slot=s.cell, slotKey=s.key,
+            targetBee=targetBee, stage=stage, state=state, priorityCounts=priorityCounts}
+    end
+
+    local anyEligibleOnCooldown = false
+    for key, cell in pairs(cells) do
+        if cell.beeType then
+            local kind = classifyBee(cell.beeType, state, priorityCounts)
+            if isEligibleKind(kind) and not ready(key) then
+                anyEligibleOnCooldown = true; break
+            end
+        end
+    end
+    if anyEligibleOnCooldown then
+        return {action="wait", stage=stage, state=state, priorityCounts=priorityCounts,
+            reason="Waiting for slot cooldowns"}
+    end
+
+    return {action="no_eligible", stage=stage, state=state, priorityCounts=priorityCounts,
+        reason="No eligible slots remain"}
+end
+
+local function placeJelly(cell, jellyType)
+    return invokeConstructHiveCell(cell.x, cell.y, jellyType, 1)
+end
+
+function BuildHive.tick()
+    if not BuildHive.running then return end
+    if not Cache then BuildHive.status = "Cache unavailable"; return end
+    if _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    local now = os.clock()
+
+    if now < BuildHive.pauseUntil then
+        BuildHive.status = string.format("Paused (%.0fs)", BuildHive.pauseUntil - now); return
+    end
+
+    if BuildHive.pendingSlot then
+        local elapsed = now - BuildHive.pendingStartedAt
+        if elapsed < BuildHive.PENDING_INITIAL_WAIT then
+            BuildHive.status = "Verifying Replacement"
+            return
+        end
+        local freshCells = scanHive(); if not freshCells then return end
+        local key = BuildHive.pendingSlot.x..","..BuildHive.pendingSlot.y
+        local newCell = freshCells[key]
+        local changed = newCell and newCell.beeType ~= BuildHive.pendingSlot.beeType
+        if changed then
+            BuildHive.failStreak = 0
+            BuildHive.pendingSlot = nil
+            BuildHive.pendingTargetBee = nil
+            BuildHive.lastConfirmedAt = now
+            logConsole(string.format("[BuildHive] Slot (%d,%d) -> %s", newCell.x, newCell.y, tostring(newCell.beeType)), "good")
+        elseif elapsed >= BuildHive.PENDING_MAX_WAIT then
+            BuildHive.failStreak = BuildHive.failStreak + 1
+            BuildHive.slotCooldowns[key] = now + BuildHive.SLOT_COOLDOWN
+            BuildHive.pendingSlot = nil
+            BuildHive.pendingTargetBee = nil
+            if BuildHive.failStreak >= BuildHive.FAIL_THRESHOLD then
+                BuildHive.pauseUntil = now + BuildHive.FAIL_PAUSE
+                BuildHive.failStreak = 0
+                BuildHive.status = "Paused: no hive change detected"
+            else
+                BuildHive.status = "Timeout; slot cooled down"
+            end
+        end
+        return
+    end
+
+    if now - BuildHive.lastAttemptAt < BuildHive.SCAN_INTERVAL then return end
+    BuildHive.lastAttemptAt = now
+
+    BuildHive.status = "Scanning Hive"
+    local cells = scanHive()
+    if not cells then BuildHive.status = "Cannot read hive"; return end
+
+    BuildHive.status = "Calculating Requirements"
+    local state, priorityCounts, stage = computeAll(cells)
+
+    local aligned, alignStatus = alignSettingForStage(stage)
+    if not aligned then
+        BuildHive.status = string.format("Aligning Until Legendary — %s (%.1fs)",
+            alignStatus, now - StageControl.stageEnteredAt)
+        return
+    end
+
+    BuildHive.status = "Finding Eligible Slot"
+    local plan = planNextAction(cells)
+
+    if plan.action == "done" then
+        BuildHive.running = false
+        BuildHive.status = "Build Complete"
+        logConsole("[BuildHive] Build Complete!", "good")
+        return
+    elseif plan.action == "no_eligible" then
+        BuildHive.running = false
+        BuildHive.status = "No Eligible Slots"
+        return
+    elseif plan.action == "wait" then
+        BuildHive.status = "Waiting: " .. (plan.reason or "cooldowns")
+        return
+    end
+
+    if (Inventory.get("RoyalJelly") or 0) < 1 then
+        BuildHive.running = false
+        BuildHive.status = "Out of Royal Jelly"
+        logConsole("[BuildHive] Stopped: Out of Royal Jelly", "error")
+        return
+    end
+
+    local actionMsg, targetLabel
+    if plan.action == "reroll_excess" then
+        targetLabel = plan.targetBee or plan.sourceBee
+        actionMsg = string.format("Replacing: %s @ (%d,%d)", targetLabel, plan.slot.x, plan.slot.y)
+    elseif plan.action == "reroll_gifted_excess" then
+        targetLabel = plan.sourceBee
+        actionMsg = string.format("Gifted upgrade: replacing ungifted %s @ (%d,%d)", targetLabel, plan.slot.x, plan.slot.y)
+    elseif plan.action == "reroll_priority_excess" then
+        targetLabel = plan.sourceBee
+        actionMsg = string.format("Replacing: excess %s @ (%d,%d)", targetLabel, plan.slot.x, plan.slot.y)
+    elseif plan.action == "reroll_legendary" then
+        targetLabel = plan.targetBee or plan.sourceBee
+        actionMsg = string.format("Replacing: %s @ (%d,%d)", targetLabel, plan.slot.x, plan.slot.y)
+    else
+        targetLabel = plan.targetBee or "priority bee"
+        actionMsg = string.format("Replacing: %s @ (%d,%d)", targetLabel, plan.slot.x, plan.slot.y)
+    end
+    BuildHive.status = actionMsg
+    logConsole("[BuildHive] " .. actionMsg, "info")
+
+    local ok, msg, dataComplete = placeJelly(plan.slot, "RoyalJelly")
+    BuildHive.lastFireAt = now
+    if not ok then
+        BuildHive.failStreak = BuildHive.failStreak + 1
+        BuildHive.slotCooldowns[plan.slotKey] = now + BuildHive.SLOT_COOLDOWN
+        BuildHive.status = "Remote Failed: " .. tostring(msg)
+        if BuildHive.failStreak >= BuildHive.FAIL_THRESHOLD then
+            BuildHive.pauseUntil = now + BuildHive.FAIL_PAUSE; BuildHive.failStreak = 0
+        end
+        return
+    end
+    if dataComplete then
+        BuildHive.lastConfirmedAt = now
+        BuildHive.failStreak = 0
+        BuildHive.status = "Replacing: confirmed, continuing"
+    else
+        BuildHive.pendingSlot = plan.slot
+        BuildHive.pendingStartedAt = now
+        BuildHive.pendingTargetBee = plan.targetBee
+        BuildHive.status = "Waiting for Server"
+    end
+end
+
+--=====================================================================
+-- 11.66 SEPARATE CONTINUOUS HIVE KEEPER (EXACT 100 RJ REQUIREMENT)
+-- Runs continuously when toggled ON & Royal Jelly == 100 (NOT >= 100).
+-- Keeps 1 of: Bomber, Bumble, Cool, Looker, Stubborn (if Gifted exists, replaces ungifted).
+-- Removes all (0 kept): Brave, Hasty, Rad, Rascal, Exhausted, Demo, Honey, Rage.
+-- Keeps all unlisted bees untouched.
+--=====================================================================
+local HiveKeeper = {
+    status = "Off",
+    targetText = "None",
+    inFlight = false,
+    pendingSlot = nil,
+    lastAttemptAt = 0,
+    pauseUntil = 0,
+    failStreak = 0,
+    COOLDOWN = 0.45,
+    VERIFY_TIMEOUT = 3.0,
+    rules = {
+        Bomber    = 1,
+        Brave     = 0,
+        Bumble    = 1,
+        Cool      = 1,
+        Hasty     = 0,
+        Looker    = 1,
+        Rad       = 0,
+        Rascal    = 0,
+        Stubborn  = 1,
+        Exhausted = 0,
+        Demo      = 0,
+        Honey     = 0,
+        Rage      = 0,
+    },
+    ruleOrder = {
+        "Brave", "Hasty", "Rad", "Rascal", "Exhausted", "Demo", "Honey", "Rage",
+        "Bomber", "Bumble", "Cool", "Looker", "Stubborn"
+    }
+}
+
+local function findHiveKeeperCandidates(cells)
+    if not cells then return 0, nil end
+    local byType = {}
+    for beeName in pairs(HiveKeeper.rules) do
+        byType[beeName] = {}
+    end
+
+    for key, cell in pairs(cells) do
+        local bt = cell.beeType
+        if bt and byType[bt] ~= nil then
+            table.insert(byType[bt], {
+                key = key,
+                cell = cell,
+                gifted = isGiftedCell(cell)
+            })
+        end
+    end
+
+    local toReplace = {}
+    for _, beeName in ipairs(HiveKeeper.ruleOrder) do
+        local keepLimit = HiveKeeper.rules[beeName]
+        local list = byType[beeName]
+        if #list > keepLimit then
+            table.sort(list, function(a, b)
+                if a.gifted ~= b.gifted then
+                    return a.gifted == true
+                end
+                if a.cell.y ~= b.cell.y then
+                    return a.cell.y < b.cell.y
+                end
+                return a.cell.x < b.cell.x
+            end)
+            for i = keepLimit + 1, #list do
+                table.insert(toReplace, {
+                    key = list[i].key,
+                    cell = list[i].cell,
+                    beeType = beeName,
+                    gifted = list[i].gifted,
+                    reason = (keepLimit == 0) and "Banned (0)" or (list[1].gifted and "Ungifted dup (Gifted kept)" or "Duplicate (>1)")
+                })
+            end
+        end
+    end
+
+    table.sort(toReplace, function(a, b)
+        if a.cell.y ~= b.cell.y then return a.cell.y < b.cell.y end
+        return a.cell.x < b.cell.x
+    end)
+
+    return #toReplace, toReplace[1]
+end
+
+function HiveKeeper.tick()
+    if not State.autoHiveKeeper then
+        HiveKeeper.status = "Off"
+        HiveKeeper.targetText = "None"
+        HiveKeeper.pendingSlot = nil
+        HiveKeeper.inFlight = false
+        return
+    end
+    if not State.running or _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    if HiveKeeper.inFlight then return end
+
+    local now = os.clock()
+    if now < HiveKeeper.pauseUntil then
+        HiveKeeper.status = string.format("Paused (%.0fs)", HiveKeeper.pauseUntil - now)
+        return
+    end
+
+    local rjQty = Inventory.get("RoyalJelly") or 0
+    if rjQty ~= CONFIG.HIVE_KEEPER_EXACT_RJ then
+        HiveKeeper.status = string.format("Waiting for exact 100 RJ (have %s)", formatExact(rjQty))
+        HiveKeeper.targetText = "Paused (RJ ≠ 100)"
+        return
+    end
+
+    local cells = scanHive()
+    if not cells then
+        HiveKeeper.status = "Cannot read hive"
+        return
+    end
+
+    if HiveKeeper.pendingSlot then
+        local p = HiveKeeper.pendingSlot
+        local curCell = cells[p.key]
+        local changed = curCell and (curCell.beeType ~= p.prevBee or isGiftedCell(curCell) ~= p.prevGifted)
+        if changed then
+            HiveKeeper.pendingSlot = nil
+            HiveKeeper.failStreak = 0
+            local newName = curCell and curCell.beeType or "?"
+            HiveKeeper.status = string.format("Replaced %s -> %s @ (%d,%d)", p.prevBee, newName, p.x, p.y)
+            logConsole(string.format("[HiveKeeper] (%d,%d): %s -> %s", p.x, p.y, p.prevBee, newName), "good")
+        elseif now - p.startedAt >= HiveKeeper.VERIFY_TIMEOUT then
+            HiveKeeper.pendingSlot = nil
+            HiveKeeper.failStreak = HiveKeeper.failStreak + 1
+            if HiveKeeper.failStreak >= 3 then
+                HiveKeeper.pauseUntil = now + 15
+                HiveKeeper.failStreak = 0
+                HiveKeeper.status = "Paused: RJ unconfirmed"
+            else
+                HiveKeeper.status = "Unconfirmed; rechecking"
+            end
+        else
+            HiveKeeper.status = string.format("Verifying %s @ (%d,%d)…", p.prevBee, p.x, p.y)
+        end
+        return
+    end
+
+    local count, nextCand = findHiveKeeperCandidates(cells)
+    if not nextCand or count == 0 then
+        HiveKeeper.targetText = "None (Hive Clean)"
+        HiveKeeper.status = "Active — All kept bees match rules"
+        return
+    end
+
+    HiveKeeper.targetText = string.format("%s @ (%d,%d) [%s]", nextCand.beeType, nextCand.cell.x, nextCand.cell.y, nextCand.reason)
+
+    if now - HiveKeeper.lastAttemptAt < HiveKeeper.COOLDOWN then return end
+    HiveKeeper.lastAttemptAt = now
+    HiveKeeper.inFlight = true
+    HiveKeeper.status = string.format("Rerolling %s @ (%d,%d)…", nextCand.beeType, nextCand.cell.x, nextCand.cell.y)
+    logConsole(string.format("[HiveKeeper] Rerolling %s @ (%d,%d) (%s)", nextCand.beeType, nextCand.cell.x, nextCand.cell.y, nextCand.reason), "info")
+
+    local ok, msg, dataComplete = invokeConstructHiveCell(nextCand.cell.x, nextCand.cell.y, "RoyalJelly", 1)
+    HiveKeeper.inFlight = false
+
+    if not ok then
+        HiveKeeper.failStreak = HiveKeeper.failStreak + 1
+        HiveKeeper.status = "Failed: " .. tostring(msg)
+        logConsole("[HiveKeeper] Failed: " .. tostring(msg), "error")
+        if HiveKeeper.failStreak >= 3 then
+            HiveKeeper.pauseUntil = now + 15
+            HiveKeeper.failStreak = 0
+        end
+        return
+    end
+
+    if dataComplete then
+        HiveKeeper.failStreak = 0
+        local fresh = scanHive()
+        local updatedCell = fresh and fresh[nextCand.key]
+        local resultBee = updatedCell and updatedCell.beeType or "?"
+        HiveKeeper.status = string.format("Replaced %s -> %s @ (%d,%d)", nextCand.beeType, resultBee, nextCand.cell.x, nextCand.cell.y)
+        logConsole(string.format("[HiveKeeper] (%d,%d): %s -> %s", nextCand.cell.x, nextCand.cell.y, nextCand.beeType, resultBee), "good")
+    else
+        HiveKeeper.pendingSlot = {
+            key = nextCand.key,
+            x = nextCand.cell.x,
+            y = nextCand.cell.y,
+            prevBee = nextCand.beeType,
+            prevGifted = nextCand.gifted,
+            startedAt = now,
+        }
+        HiveKeeper.status = string.format("Verifying %s @ (%d,%d)…", nextCand.beeType, nextCand.cell.x, nextCand.cell.y)
+    end
+end
+
+--=====================================================================
+-- 11.67 24/7 AUTO FEED (TREATS & MOON CHARMS)
+-- Levels all bees evenly (lowest level first), prioritizes Event Bees,
+-- then lowest bond. Feeds 10 Moon Charms (preserving Keep reserve) or
+-- customizable Treat batch (default 1,000) one request at a time.
+--=====================================================================
+local AutoFeed = {
+    status = "Off",
+    targetText = "None",
+    inFlight = false,
+    pendingFeed = nil,
+    lastAttemptAt = 0,
+    pauseUntil = 0,
+    COOLDOWN = 0.65,
+    VERIFY_TIMEOUT = 3.5,
+}
+
+local function findLowestBondTargetBee(cells)
+    if not cells then return nil end
+    local candidates = {}
+    for key, cell in pairs(cells) do
+        if cell.beeType then
+            local rarity = getBeeRarity(cell.beeType)
+            candidates[#candidates+1] = {
+                key = key,
+                cell = cell,
+                beeType = cell.beeType,
+                level = cell.level or 1,
+                bond = cell.bond or 0,
+                isEvent = (rarity == "Event"),
+            }
+        end
+    end
+    if #candidates == 0 then return nil end
+
+    table.sort(candidates, function(a, b)
+        -- 1. Keep all bees at the same level (lowest level first)
+        if a.level ~= b.level then
+            return a.level < b.level
+        end
+        -- 2. Prioritize Event Bees among bees at the same level
+        if a.isEvent ~= b.isEvent then
+            return a.isEvent == true
+        end
+        -- 3. Lowest bond first
+        if a.bond ~= b.bond then
+            return a.bond < b.bond
+        end
+        if a.cell.y ~= b.cell.y then
+            return a.cell.y < b.cell.y
+        end
+        return a.cell.x < b.cell.x
+    end)
+
+    return candidates[1]
+end
+
+function AutoFeed.tick()
+    if not State.autoFeedMoonCharm and not State.autoFeedTreat then
+        AutoFeed.status = "Off"
+        AutoFeed.targetText = "None"
+        AutoFeed.pendingFeed = nil
+        AutoFeed.inFlight = false
+        return
+    end
+    if not State.running or _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    if AutoFeed.inFlight then return end
+
+    local now = os.clock()
+    if now < AutoFeed.pauseUntil then
+        AutoFeed.status = string.format("Paused (%.0fs)", AutoFeed.pauseUntil - now)
+        return
+    end
+
+    local cells = scanHive()
+    if not cells then
+        AutoFeed.status = "Cannot read hive"
+        return
+    end
+
+    -- Verify pending asynchronous feed update before sending next request
+    if AutoFeed.pendingFeed then
+        local pf = AutoFeed.pendingFeed
+        local curInv = Inventory.get(pf.itemType) or 0
+        local consumed = pf.preInv - curInv
+        local curCell = cells[pf.key]
+        local bondOrLvlChanged = curCell and ((curCell.level or 1) > pf.preLevel or (curCell.bond or 0) ~= pf.preBond)
+
+        if consumed >= pf.requestedQty then
+            AutoFeed.pendingFeed = nil
+            AutoFeed.status = string.format("Fed %s %s to %s @ (%d,%d) ✓",
+                formatExact(pf.requestedQty), pf.displayItem, pf.beeType, pf.x, pf.y)
+            logConsole(string.format("[AutoFeed] Fed %s %s to %s @ (%d,%d)",
+                formatExact(pf.requestedQty), pf.displayItem, pf.beeType, pf.x, pf.y), "good")
+        elseif consumed > 0 and consumed < pf.requestedQty then
+            AutoFeed.pendingFeed = nil
+            local limMsg = string.format("Limitation: server accepted %s/%s %s per request",
+                formatExact(consumed), formatExact(pf.requestedQty), pf.displayItem)
+            AutoFeed.status = limMsg
+            AutoFeed.pauseUntil = now + 20
+            setStatus("[AutoFeed] " .. limMsg, "error")
+        elseif now - pf.startedAt >= AutoFeed.VERIFY_TIMEOUT then
+            AutoFeed.pendingFeed = nil
+            if bondOrLvlChanged then
+                AutoFeed.status = string.format("Fed %s %s to %s @ (%d,%d) ✓",
+                    formatExact(pf.requestedQty), pf.displayItem, pf.beeType, pf.x, pf.y)
+            else
+                local limMsg = string.format("Server did not accept batch %s %s (no inventory change)",
+                    formatExact(pf.requestedQty), pf.displayItem)
+                AutoFeed.status = limMsg
+                AutoFeed.pauseUntil = now + 20
+                setStatus("[AutoFeed] " .. limMsg, "error")
+            end
+        else
+            AutoFeed.status = string.format("Verifying %s x%s @ (%d,%d)…",
+                pf.displayItem, formatExact(pf.requestedQty), pf.x, pf.y)
+        end
+        return
+    end
+
+    local target = findLowestBondTargetBee(cells)
+    if not target then
+        AutoFeed.targetText = "None (no bees in hive)"
+        AutoFeed.status = "Waiting for bees in hive"
+        return
+    end
+
+    AutoFeed.targetText = string.format("%s Bee%s • Lv.%d (Bond: %s) @ (%d,%d)",
+        target.beeType, target.isEvent and " [EVENT]" or "", target.level, formatExact(target.bond), target.cell.x, target.cell.y)
+
+    -- Determine which enabled item can be fed according to strict rules
+    local feedItemType, feedDisplay, feedQty = nil, nil, 0
+
+    if State.autoFeedMoonCharm then
+        local moonQty = Inventory.get("MoonCharm") or 0
+        local keepReserve = math.max(0, math.floor(tonumber(State.keepMoonCharm) or CONFIG.DEFAULT_KEEP_MOON_CHARM))
+        local batch = CONFIG.MOON_CHARM_BATCH -- 10 per request
+        -- Must exceed reserve and never consume the configured reserve
+        if moonQty > keepReserve and (moonQty - batch) >= keepReserve then
+            feedItemType = "MoonCharm"
+            feedDisplay = "Moon Charm"
+            feedQty = batch
+        end
+    end
+
+    if not feedItemType and State.autoFeedTreat then
+        local treatQty = Inventory.get("Treat") or 0
+        local batch = math.max(1, math.floor(tonumber(State.treatBatchAmount) or CONFIG.DEFAULT_TREAT_BATCH))
+        if treatQty >= batch then
+            feedItemType = "Treat"
+            feedDisplay = "Treat"
+            feedQty = batch
+        end
+    end
+
+    if not feedItemType then
+        local parts = {}
+        if State.autoFeedMoonCharm then
+            local mq = Inventory.get("MoonCharm") or 0
+            local kr = math.max(0, math.floor(tonumber(State.keepMoonCharm) or CONFIG.DEFAULT_KEEP_MOON_CHARM))
+            parts[#parts+1] = string.format("MoonCharm %s/%s", formatExact(mq), formatExact(kr + CONFIG.MOON_CHARM_BATCH))
+        end
+        if State.autoFeedTreat then
+            local tq = Inventory.get("Treat") or 0
+            local tb = math.max(1, math.floor(tonumber(State.treatBatchAmount) or CONFIG.DEFAULT_TREAT_BATCH))
+            parts[#parts+1] = string.format("Treat %s/%s", formatExact(tq), formatExact(tb))
+        end
+        AutoFeed.status = "Waiting for threshold (" .. table.concat(parts, " | ") .. ")"
+        return
+    end
+
+    if now - AutoFeed.lastAttemptAt < AutoFeed.COOLDOWN then return end
+    AutoFeed.lastAttemptAt = now
+
+    local preInv = Inventory.get(feedItemType) or 0
+    local preLevel = target.level
+    local preBond = target.bond
+
+    AutoFeed.inFlight = true
+    AutoFeed.status = string.format("Feeding %s %s to %s @ (%d,%d)…",
+        formatExact(feedQty), feedDisplay, target.beeType, target.cell.x, target.cell.y)
+
+    local ok, msg, dataComplete, amountLeft = invokeConstructHiveCell(target.cell.x, target.cell.y, feedItemType, feedQty)
+    AutoFeed.inFlight = false
+
+    if not ok then
+        local limMsg = string.format("Server rejected %s x%s: %s", feedDisplay, formatExact(feedQty), tostring(msg))
+        AutoFeed.status = limMsg
+        AutoFeed.pauseUntil = now + 20
+        setStatus("[AutoFeed] " .. limMsg, "error")
+        return
+    end
+
+    if dataComplete and type(amountLeft) == "number" then
+        local consumed = preInv - amountLeft
+        if consumed == feedQty then
+            AutoFeed.status = string.format("Fed %s %s to %s @ (%d,%d) ✓",
+                formatExact(feedQty), feedDisplay, target.beeType, target.cell.x, target.cell.y)
+            logConsole(string.format("[AutoFeed] Fed %s %s to %s (Lv.%d) @ (%d,%d)",
+                formatExact(feedQty), feedDisplay, target.beeType, target.level, target.cell.x, target.cell.y), "good")
+        elseif consumed > 0 then
+            local limMsg = string.format("Limitation: server only consumed %s/%s %s per request",
+                formatExact(consumed), formatExact(feedQty), feedDisplay)
+            AutoFeed.status = limMsg
+            AutoFeed.pauseUntil = now + 20
+            setStatus("[AutoFeed] " .. limMsg, "error")
+        else
+            local limMsg = string.format("Limitation: server did not accept %s x%s (0 consumed)",
+                feedDisplay, formatExact(feedQty))
+            AutoFeed.status = limMsg
+            AutoFeed.pauseUntil = now + 20
+            setStatus("[AutoFeed] " .. limMsg, "error")
+        end
+    else
+        AutoFeed.pendingFeed = {
+            key = target.key,
+            x = target.cell.x,
+            y = target.cell.y,
+            beeType = target.beeType,
+            itemType = feedItemType,
+            displayItem = feedDisplay,
+            requestedQty = feedQty,
+            preInv = preInv,
+            preLevel = preLevel,
+            preBond = preBond,
+            startedAt = now,
+        }
+        AutoFeed.status = string.format("Verifying %s x%s @ (%d,%d)…",
+            feedDisplay, formatExact(feedQty), target.cell.x, target.cell.y)
+    end
+end
+
+--=====================================================================
+-- 11.68 AUTO FILL & HATCH EGG (2 FUNCTIONS IN ONE)
+--=====================================================================
+local AutoFillAndHatch = {
+    status = "Idle",
+    mode = "Idle",
+    inFlight = false,
+    pendingPlace = nil,
+    pendingPurchase = nil,
+    lastAttemptAt = 0,
+    pauseUntil = 0,
+    failStreak = 0,
+    insufficientHoneyLogged = false,
+    COOLDOWN = 0.65,
+    VERIFY_TIMEOUT = 3.5,
+}
+
+local function getEmptyHiveCells(cells)
+    local empty = {}
+    if not cells then return empty end
+    for key, cell in pairs(cells) do
+        if cell.unlocked and not cell.beeType then
+            empty[#empty+1] = {key=key, cell=cell}
+        end
+    end
+    table.sort(empty, sortByXY)
+    return empty
+end
+
+local function getBasicBeeCells(cells)
+    local basics = {}
+    if not cells then return basics end
+    for key, cell in pairs(cells) do
+        if cell.beeType == "Basic" then
+            basics[#basics+1] = {key=key, cell=cell}
+        end
+    end
+    table.sort(basics, sortByXY)
+    return basics
+end
+
+local function getHatchableBeeCells(cells)
+    local hatchable = {}
+    if not cells then return hatchable end
+    local state, priorityCounts = computeAll(cells)
+    for key, cell in pairs(cells) do
+        if cell.beeType and not isGiftedCell(cell) then
+            local kind = classifyBee(cell.beeType, state, priorityCounts)
+            if kind == "base" or kind == "target_excess" or kind == "priority_excess" then
+                hatchable[#hatchable+1] = {key=key, cell=cell}
+            end
+        end
+    end
+    table.sort(hatchable, sortByXY)
+    return hatchable
+end
+
+local function getAvailableEventEgg(cells)
+    local ownedBees = {}
+    if cells then
+        for _, cell in pairs(cells) do
+            if cell.beeType then
+                ownedBees[cell.beeType] = true
+            end
+        end
+    end
+    for _, ev in ipairs(EVENT_BEE_EGGS) do
+        local qty = Inventory.get(ev.itemId) or 0
+        if qty > 0 and not ownedBees[ev.beeType] then
+            return ev.itemId, ev.label, qty
+        end
+    end
+    return nil, nil, 0
+end
+
+local function getTotalEventEggCount()
+    local total = 0
+    for _, ev in ipairs(EVENT_BEE_EGGS) do
+        total = total + (Inventory.get(ev.itemId) or 0)
+    end
+    return total
+end
+
+function AutoFillAndHatch.tick()
+    if not State.autoFillAndHatch then
+        AutoFillAndHatch.status = "Off"
+        AutoFillAndHatch.mode = "Idle"
+        AutoFillAndHatch.pendingPlace = nil
+        AutoFillAndHatch.pendingPurchase = nil
+        AutoFillAndHatch.inFlight = false
+        AutoFillAndHatch.insufficientHoneyLogged = false
+        return
+    end
+    if not State.running or _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    if AutoFillAndHatch.inFlight then return end
+
+    local now = os.clock()
+    if now < AutoFillAndHatch.pauseUntil then
+        AutoFillAndHatch.status = string.format("Paused (%.0fs)", AutoFillAndHatch.pauseUntil - now)
+        return
+    end
+
+    local cells = scanHive()
+    if not cells then
+        AutoFillAndHatch.status = "Waiting for hive data"
+        return
+    end
+
+    if AutoFillAndHatch.pendingPlace then
+        local p = AutoFillAndHatch.pendingPlace
+        local cell = cells[p.key]
+        local confirmed = false
+        if p.isHatchReplace then
+            confirmed = cell and (cell.beeType ~= p.prevBee or isGiftedCell(cell))
+        else
+            confirmed = cell and cell.beeType ~= nil
+        end
+
+        if confirmed then
+            AutoFillAndHatch.pendingPlace = nil
+            AutoFillAndHatch.failStreak = 0
+            local newBee = cell and cell.beeType or "?"
+            AutoFillAndHatch.status = string.format("%s %s @ (%d,%d)",
+                p.isHatchReplace and "Replaced with" or "Filled", p.eggType, p.x, p.y)
+            logConsole(string.format("[Fill&Hatch] (%d,%d) used %s -> %s", p.x, p.y, p.eggType, newBee), "good")
+        elseif now - p.startedAt >= AutoFillAndHatch.VERIFY_TIMEOUT then
+            AutoFillAndHatch.pendingPlace = nil
+            AutoFillAndHatch.failStreak = AutoFillAndHatch.failStreak + 1
+            if AutoFillAndHatch.failStreak >= 3 then
+                AutoFillAndHatch.pauseUntil = now + 15
+                AutoFillAndHatch.failStreak = 0
+                AutoFillAndHatch.status = "Paused: action unconfirmed"
+            else
+                AutoFillAndHatch.status = "Action unconfirmed; retrying"
+            end
+        else
+            AutoFillAndHatch.status = string.format("Verifying %s @ (%d,%d)…", p.eggType, p.x, p.y)
+        end
+        return
+    end
+
+    if AutoFillAndHatch.pendingPurchase then
+        local pur = AutoFillAndHatch.pendingPurchase
+        local curBasic = Inventory.get("Basic") or 0
+        if curBasic > pur.preCount then
+            AutoFillAndHatch.pendingPurchase = nil
+            AutoFillAndHatch.failStreak = 0
+            AutoFillAndHatch.status = "Basic Egg purchased ✓"
+            logConsole("[Fill&Hatch] Purchased 1 Basic Egg", "good")
+        elseif now - pur.startedAt >= AutoFillAndHatch.VERIFY_TIMEOUT then
+            AutoFillAndHatch.pendingPurchase = nil
+            AutoFillAndHatch.failStreak = AutoFillAndHatch.failStreak + 1
+            if AutoFillAndHatch.failStreak >= 2 then
+                AutoFillAndHatch.pauseUntil = now + 20
+                AutoFillAndHatch.failStreak = 0
+                AutoFillAndHatch.status = "Paused: purchase unconfirmed"
+            else
+                AutoFillAndHatch.status = "Purchase unconfirmed; retrying"
+            end
+        else
+            AutoFillAndHatch.status = "Verifying Basic Egg purchase…"
+        end
+        return
+    end
+
+    if now - AutoFillAndHatch.lastAttemptAt < AutoFillAndHatch.COOLDOWN then return end
+
+    -- PRIORITY STEP 0: AUTO ROYAL JELLY ANY BASIC BEE IMMEDIATELY
+    local basicCells = getBasicBeeCells(cells)
+    if #basicCells > 0 then
+        local rjQty = Inventory.get("RoyalJelly") or 0
+        if rjQty > 0 then
+            local bSlot = basicCells[1].cell
+            AutoFillAndHatch.mode = "Auto RJ Basic Bee"
+            AutoFillAndHatch.lastAttemptAt = now
+            AutoFillAndHatch.inFlight = true
+            AutoFillAndHatch.status = string.format("[RJ Basic] Replacing Basic Bee @ (%d,%d)…", bSlot.x, bSlot.y)
+            logConsole(string.format("[Fill&Hatch] Using RoyalJelly on Basic Bee @ (%d,%d)", bSlot.x, bSlot.y), "info")
+            local ok, msg, dataComplete = invokeConstructHiveCell(bSlot.x, bSlot.y, "RoyalJelly", 1)
+            AutoFillAndHatch.inFlight = false
+            if not ok then
+                AutoFillAndHatch.failStreak = AutoFillAndHatch.failStreak + 1
+                AutoFillAndHatch.status = "[RJ Basic] Failed: " .. tostring(msg)
+                if AutoFillAndHatch.failStreak >= 3 then
+                    AutoFillAndHatch.pauseUntil = now + 15
+                    AutoFillAndHatch.failStreak = 0
+                end
+                return
+            end
+            if dataComplete then
+                AutoFillAndHatch.failStreak = 0
+                AutoFillAndHatch.status = string.format("[RJ Basic] Replaced Basic Bee @ (%d,%d) ✓", bSlot.x, bSlot.y)
+                logConsole(string.format("[Fill&Hatch] Replaced Basic Bee @ (%d,%d)", bSlot.x, bSlot.y), "good")
+            else
+                AutoFillAndHatch.pendingPlace = {
+                    key=bSlot.x..","..bSlot.y, x=bSlot.x, y=bSlot.y,
+                    eggType="RoyalJelly", prevBee="Basic", isHatchReplace=true, startedAt=now
+                }
+                AutoFillAndHatch.status = string.format("[RJ Basic] Verifying @ (%d,%d)…", bSlot.x, bSlot.y)
+            end
+            return
+        end
+    end
+
+    local eventEggId = getAvailableEventEgg(cells)
+    local silverQty = Inventory.get("Silver") or 0
+    local goldQty   = Inventory.get("Gold") or 0
+    local basicQty  = Inventory.get("Basic") or 0
+
+    -- FUNCTION 1: FILL MISSING UNLOCKED HIVE SLOTS (Event Eggs > Silver > Gold > Basic)
+    local emptyList = getEmptyHiveCells(cells)
+    if #emptyList > 0 then
+        AutoFillAndHatch.mode = "Function 1: Fill Missing Slots"
+        local target = emptyList[1].cell
+        local eggToUse = nil
+        if eventEggId then
+            eggToUse = eventEggId
+        elseif silverQty > 0 then
+            eggToUse = "Silver"
+        elseif goldQty > 0 then
+            eggToUse = "Gold"
+        elseif basicQty > 0 then
+            eggToUse = "Basic"
+        end
+
+        if eggToUse then
+            AutoFillAndHatch.insufficientHoneyLogged = false
+            AutoFillAndHatch.lastAttemptAt = now
+            AutoFillAndHatch.inFlight = true
+            AutoFillAndHatch.status = string.format("[Fill] Placing %s @ (%d,%d)…", eggToUse, target.x, target.y)
+            logConsole(string.format("[Fill&Hatch] Filling empty slot (%d,%d) with %s", target.x, target.y, eggToUse), "info")
+            local ok, msg, dataComplete = invokeConstructHiveCell(target.x, target.y, eggToUse, 1)
+            AutoFillAndHatch.inFlight = false
+            if not ok then
+                AutoFillAndHatch.failStreak = AutoFillAndHatch.failStreak + 1
+                AutoFillAndHatch.status = "[Fill] Failed: " .. tostring(msg)
+                if AutoFillAndHatch.failStreak >= 3 then
+                    AutoFillAndHatch.pauseUntil = now + 15
+                    AutoFillAndHatch.failStreak = 0
+                end
+                return
+            end
+            if dataComplete then
+                AutoFillAndHatch.failStreak = 0
+                AutoFillAndHatch.status = string.format("[Fill] Placed %s @ (%d,%d)", eggToUse, target.x, target.y)
+                logConsole(string.format("[Fill&Hatch] Filled (%d,%d) with %s", target.x, target.y, eggToUse), "good")
+            else
+                AutoFillAndHatch.pendingPlace = {
+                    key=target.x..","..target.y, x=target.x, y=target.y,
+                    eggType=eggToUse, isHatchReplace=false, startedAt=now
+                }
+                AutoFillAndHatch.status = string.format("[Fill] Verifying %s @ (%d,%d)…", eggToUse, target.x, target.y)
+            end
+            return
+        end
+
+        local honey = getCurrentHoney() or 0
+        if honey < CONFIG.BASIC_EGG_HONEY_COST then
+            AutoFillAndHatch.status = string.format("[Fill] Need %s Honey (have %s)", formatExact(CONFIG.BASIC_EGG_HONEY_COST), formatExact(honey))
+            if not AutoFillAndHatch.insufficientHoneyLogged then
+                AutoFillAndHatch.insufficientHoneyLogged = true
+                setStatus("Auto Fill & Hatch: insufficient Honey for Basic Egg (need 10,000,000).", "warn")
+            end
+            return
+        end
+
+        AutoFillAndHatch.insufficientHoneyLogged = false
+        AutoFillAndHatch.lastAttemptAt = now
+        AutoFillAndHatch.inFlight = true
+        AutoFillAndHatch.status = "[Fill] Purchasing 1 Basic Egg…"
+        logConsole("[Fill&Hatch] Purchasing 1 Basic Egg for empty slot", "info")
+        local preBasic = basicQty
+        local ok, msg = sendPurchase("Basic", 1)
+        AutoFillAndHatch.inFlight = false
+        if not ok then
+            AutoFillAndHatch.failStreak = AutoFillAndHatch.failStreak + 1
+            AutoFillAndHatch.status = "[Fill] Purchase failed: " .. tostring(msg)
+            if AutoFillAndHatch.failStreak >= 2 then
+                AutoFillAndHatch.pauseUntil = now + 20
+                AutoFillAndHatch.failStreak = 0
+            end
+            return
+        end
+        local postBasic = Inventory.get("Basic") or 0
+        if postBasic > preBasic then
+            AutoFillAndHatch.failStreak = 0
+            AutoFillAndHatch.status = "[Fill] Purchased Basic Egg ✓"
+            logConsole("[Fill&Hatch] Purchased 1 Basic Egg", "good")
+        else
+            AutoFillAndHatch.pendingPurchase = {preCount=preBasic, startedAt=now}
+            AutoFillAndHatch.status = "[Fill] Verifying Basic Egg purchase…"
+        end
+        return
+    end
+
+    -- FUNCTION 2: AUTO HATCH EVENT EGGS > SILVER/GOLD EGGS ON REPLACEABLE SLOTS WHEN HIVE IS FULL
+    AutoFillAndHatch.mode = "Function 2: Auto Hatch Eggs"
+    local specialEgg = nil
+    if eventEggId then
+        specialEgg = eventEggId
+    elseif silverQty > 0 then
+        specialEgg = "Silver"
+    elseif goldQty > 0 then
+        specialEgg = "Gold"
+    end
+
+    if not specialEgg then
+        AutoFillAndHatch.status = "Hive full | No Event/Silver/Gold eggs to hatch"
+        return
+    end
+
+    local hatchTargets = getHatchableBeeCells(cells)
+    if #hatchTargets == 0 then
+        AutoFillAndHatch.status = string.format("Hive full | %s ready (no replaceable slots)", specialEgg)
+        return
+    end
+
+    local hTarget = hatchTargets[1].cell
+    local prevBee = hTarget.beeType
+    AutoFillAndHatch.lastAttemptAt = now
+    AutoFillAndHatch.inFlight = true
+    AutoFillAndHatch.status = string.format("[Hatch] Using %s on %s @ (%d,%d)…", specialEgg, prevBee, hTarget.x, hTarget.y)
+    logConsole(string.format("[Fill&Hatch] Hatching %s on %s @ (%d,%d)", specialEgg, prevBee, hTarget.x, hTarget.y), "info")
+    local ok, msg, dataComplete = invokeConstructHiveCell(hTarget.x, hTarget.y, specialEgg, 1)
+    AutoFillAndHatch.inFlight = false
+
+    if not ok then
+        AutoFillAndHatch.failStreak = AutoFillAndHatch.failStreak + 1
+        AutoFillAndHatch.status = "[Hatch] Failed: " .. tostring(msg)
+        if AutoFillAndHatch.failStreak >= 3 then
+            AutoFillAndHatch.pauseUntil = now + 15
+            AutoFillAndHatch.failStreak = 0
+        end
+        return
+    end
+
+    if dataComplete then
+        AutoFillAndHatch.failStreak = 0
+        AutoFillAndHatch.status = string.format("[Hatch] Hatched %s @ (%d,%d) ✓", specialEgg, hTarget.x, hTarget.y)
+        logConsole(string.format("[Fill&Hatch] Hatched %s @ (%d,%d)", specialEgg, hTarget.x, hTarget.y), "good")
+    else
+        AutoFillAndHatch.pendingPlace = {
+            key=hTarget.x..","..hTarget.y, x=hTarget.x, y=hTarget.y,
+            eggType=specialEgg, prevBee=prevBee, isHatchReplace=true, startedAt=now
+        }
+        AutoFillAndHatch.status = string.format("[Hatch] Verifying %s @ (%d,%d)…", specialEgg, hTarget.x, hTarget.y)
+    end
+end
+
+--=====================================================================
+-- 11.69 AUTO STAR JELLY
+--=====================================================================
+local AutoStarJelly = {
+    status = "Off",
+    targetBeeText = "None",
+    inFlight = false,
+    pendingSlot = nil,
+    lastAttemptAt = 0,
+    pauseUntil = 0,
+    failStreak = 0,
+    COOLDOWN = 0.65,
+    VERIFY_TIMEOUT = 3.5,
+}
+
+local function isStarJellyEligible(beeName, isGifted)
+    if not beeName or isGifted then return false end
+    if beeName == "Lion" or beeName == "Demon" then return true end
+    local rarity = getBeeRarity(beeName)
+    if rarity == "Mythic" or rarity == "Event" or rarity == "Legendary" then
+        return false
+    end
+    if rarity == "Common" or rarity == "Basic" or rarity == "Rare" or rarity == "Epic" then
+        return true
+    end
+    return false
+end
+
+local function scanStarJellyCandidates(cells)
+    if not cells then return 0, nil end
+    local typeCounts = {}
+    local eligibleSlots = {}
+
+    for key, cell in pairs(cells) do
+        if cell.beeType then
+            typeCounts[cell.beeType] = (typeCounts[cell.beeType] or 0) + 1
+            local gifted = isGiftedCell(cell)
+            if isStarJellyEligible(cell.beeType, gifted) then
+                eligibleSlots[#eligibleSlots+1] = {key=key, cell=cell, beeType=cell.beeType}
+            end
+        end
+    end
+
+    table.sort(eligibleSlots, sortByXY)
+
+    local duplicates = {}
+    local singles = {}
+    for _, entry in ipairs(eligibleSlots) do
+        if (typeCounts[entry.beeType] or 0) > 1 then
+            duplicates[#duplicates+1] = entry
+        else
+            singles[#singles+1] = entry
+        end
+    end
+
+    local totalEligible = #eligibleSlots
+    local nextTarget = duplicates[1] or singles[1]
+    return totalEligible, nextTarget
+end
+
+function AutoStarJelly.tick()
+    if not State.autoStarJelly then
+        AutoStarJelly.status = "Off"
+        AutoStarJelly.targetBeeText = "None"
+        AutoStarJelly.pendingSlot = nil
+        AutoStarJelly.inFlight = false
+        return
+    end
+    if not State.running or _G.__TEST_SIMULATOR_INSTANCE ~= INSTANCE_ID then return end
+    if AutoStarJelly.inFlight then return end
+
+    local now = os.clock()
+    if now < AutoStarJelly.pauseUntil then
+        AutoStarJelly.status = string.format("Paused (%.0fs)", AutoStarJelly.pauseUntil - now)
+        return
+    end
+
+    local cells = scanHive()
+    if not cells then
+        AutoStarJelly.status = "Cannot read hive"
+        return
+    end
+
+    if AutoStarJelly.pendingSlot then
+        local p = AutoStarJelly.pendingSlot
+        local curCell = cells[p.key]
+        local changed = curCell and (curCell.beeType ~= p.prevBee or isGiftedCell(curCell))
+        if changed then
+            AutoStarJelly.pendingSlot = nil
+            AutoStarJelly.failStreak = 0
+            AutoStarJelly.status = string.format("Replaced %s @ (%d,%d)", p.prevBee, p.x, p.y)
+            logConsole(string.format("[StarJelly] Transformed %s @ (%d,%d)", p.prevBee, p.x, p.y), "good")
+        elseif now - p.startedAt >= AutoStarJelly.VERIFY_TIMEOUT then
+            AutoStarJelly.pendingSlot = nil
+            AutoStarJelly.failStreak = AutoStarJelly.failStreak + 1
+            if AutoStarJelly.failStreak >= 3 then
+                AutoStarJelly.pauseUntil = now + 15
+                AutoStarJelly.failStreak = 0
+                AutoStarJelly.status = "Paused: Star Jelly unconfirmed"
+            else
+                AutoStarJelly.status = "Unconfirmed; rechecking hive"
+            end
+        else
+            AutoStarJelly.status = string.format("Verifying %s @ (%d,%d)…", p.prevBee, p.x, p.y)
+        end
+        return
+    end
+
+    local eligibleCount, targetEntry = scanStarJellyCandidates(cells)
+    if not targetEntry or eligibleCount <= 0 then
+        AutoStarJelly.targetBeeText = "None"
+        AutoStarJelly.status = "No eligible bees"
+        return
+    end
+
+    AutoStarJelly.targetBeeText = string.format("%s Bee (%d,%d)", targetEntry.beeType, targetEntry.cell.x, targetEntry.cell.y)
+
+    local sjQty = Inventory.get("StarJelly") or 0
+    if sjQty < 1 then
+        AutoStarJelly.status = "Out of Star Jelly"
+        return
+    end
+
+    if now - AutoStarJelly.lastAttemptAt < AutoStarJelly.COOLDOWN then return end
+    AutoStarJelly.lastAttemptAt =
